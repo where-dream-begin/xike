@@ -91,6 +91,15 @@ interface SettingsRepository {
 
     /** 0.4.2 支付后自动记账开关（默认空实现，既有测试替身无需改动） */
     suspend fun setAutoRecordEnabled(enabled: Boolean) {}
+
+    /** 0.4.23：记录一次自动记账成功捕获（用于通道健康度看板；默认空实现兼容测试替身） */
+    suspend fun markPaymentCapture(channel: String, note: String, atMillis: Long) {}
+
+    /** 0.4.23：更新检查偏好（自动检查 + 大陆镜像优先） */
+    suspend fun setUpdatePrefs(autoCheck: Boolean, mirrorFirst: Boolean) {}
+
+    /** 0.4.23：记录最近一次检查时间与已提示过的版本 */
+    suspend fun markUpdateChecked(atMillis: Long, notifiedVersion: String = "") {}
 }
 
 class DataStoreSettingsRepository(
@@ -132,7 +141,15 @@ class DataStoreSettingsRepository(
             ocrBaseUrl = p[SettingsKeys.OCR_BASE_URL] ?: "",
             ocrModel = p[SettingsKeys.OCR_MODEL] ?: "",
             strictModeEnabled = p[SettingsKeys.STRICT_MODE_ENABLED] ?: false,
-            autoRecordEnabled = p[SettingsKeys.AUTO_RECORD_ENABLED] ?: false
+            autoRecordEnabled = p[SettingsKeys.AUTO_RECORD_ENABLED] ?: false,
+            paymentLastCaptureAt = p[SettingsKeys.PAYMENT_LAST_CAPTURE_AT] ?: 0L,
+            paymentLastCaptureChannel = p[SettingsKeys.PAYMENT_LAST_CAPTURE_CHANNEL] ?: "",
+            paymentLastCaptureNote = p[SettingsKeys.PAYMENT_LAST_CAPTURE_NOTE] ?: "",
+            paymentAutoRecordCount = p[SettingsKeys.PAYMENT_AUTO_RECORD_COUNT] ?: 0,
+            updateAutoCheck = p[SettingsKeys.UPDATE_AUTO_CHECK] ?: true,
+            updateMirrorFirst = p[SettingsKeys.UPDATE_MIRROR_FIRST] ?: true,
+            updateLastCheckAt = p[SettingsKeys.UPDATE_LAST_CHECK_AT] ?: 0L,
+            updateLastNotifiedVersion = p[SettingsKeys.UPDATE_LAST_NOTIFIED_VERSION] ?: ""
         )
     }
 
@@ -336,5 +353,28 @@ class DataStoreSettingsRepository(
 
     override suspend fun setAutoRecordEnabled(enabled: Boolean) {
         dataStore.edit { it[SettingsKeys.AUTO_RECORD_ENABLED] = enabled }
+    }
+
+    override suspend fun markPaymentCapture(channel: String, note: String, atMillis: Long) {
+        dataStore.edit { p ->
+            p[SettingsKeys.PAYMENT_LAST_CAPTURE_AT] = atMillis
+            p[SettingsKeys.PAYMENT_LAST_CAPTURE_CHANNEL] = channel.take(16)
+            p[SettingsKeys.PAYMENT_LAST_CAPTURE_NOTE] = note.take(60)
+            p[SettingsKeys.PAYMENT_AUTO_RECORD_COUNT] = (p[SettingsKeys.PAYMENT_AUTO_RECORD_COUNT] ?: 0) + 1
+        }
+    }
+
+    override suspend fun setUpdatePrefs(autoCheck: Boolean, mirrorFirst: Boolean) {
+        dataStore.edit { p ->
+            p[SettingsKeys.UPDATE_AUTO_CHECK] = autoCheck
+            p[SettingsKeys.UPDATE_MIRROR_FIRST] = mirrorFirst
+        }
+    }
+
+    override suspend fun markUpdateChecked(atMillis: Long, notifiedVersion: String) {
+        dataStore.edit { p ->
+            p[SettingsKeys.UPDATE_LAST_CHECK_AT] = atMillis
+            if (notifiedVersion.isNotBlank()) p[SettingsKeys.UPDATE_LAST_NOTIFIED_VERSION] = notifiedVersion
+        }
     }
 }

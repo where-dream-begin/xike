@@ -100,7 +100,8 @@ class SummaryAlarmReceiver : BroadcastReceiver() {
                 generator = DailySummaryGenerator(container.aiClient),
                 now = { System.currentTimeMillis() },
                 butlerReviewRunner = container.butlerReviewRunner,
-                planFeedbackRunner = buildFeedbackRunner(context)
+                planFeedbackRunner = buildFeedbackRunner(context),
+                budgetRepository = container.budgetContainer.budgetRepository
             )
         }
 

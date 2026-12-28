@@ -916,3 +916,18 @@ easoningTokens；全量单测 515/515 通过。
 - **原因**：该仓库此前无远程、无 `.gitignore`，所有工作区文件（1.1GB 缓存/备份/APK/截图）被暂存，且存在一个并行工具自动生成的 `first commit` 把全部缓存纳入历史；仅重置索引后新提交仍以该提交为父，推送仍会携带父提交对象。
 - **解决方法**：新增根目录 `.gitignore` 排除构建缓存、设备备份、截图、日志、APK、本地脚本与第三方参考资料；删除旧索引重新 `git add -A`（仅 489 个源码/文档/设计文件）；用 `git commit-tree HEAD^{tree}` 重建无父根提交替换 main，`git reflog expire --expire=now --all && git gc --prune=now` 清除残留对象（仓库从 1.1GB 降至 2.14MiB）；设置 `origin` 为 `https://github.com/where-dream-begin/xike.git` 并推送成功。
 - **守则**：新仓库首次提交前必须先落 `.gitignore` 并检查最大文件；Windows 代理下推送无输出时先确认已在后台进行；提交前用 `git rev-list --objects HEAD` 核对可达对象数量与顶层目录，警惕工具自动生成的初始提交混入构建产物。
+
+## E-175：0.4.23 更新通知编译与测试问题（已解决）
+
+- **现象 1**：`UpdateCheckRunner` 使用 `android.R.drawable.stat_notify_sys` 报 `Unresolved reference`，随后 `Notification.Builder.setContentTitle` 也报未解析（链式调用被中断）。
+- **原因**：`stat_notify_sys` 不是 compileSdk 36 可用的公开资源；改用应用自有矢量图标 `R.drawable.ic_launcher_foreground` 后恢复。
+- **现象 2**：`PaymentCaptureParserTest.masksSensitiveInfoInMerchantAndNote` 中邮箱脱敏期望 `ab***@example.com`，实际输出 `abc***@example.com`。
+- **原因**：邮箱正则前缀保留位 `{1,3}` 贪婪匹配吃掉 3 个字符；改为保留最多 2 位 `{1,2}` 并要求隐藏段至少 1 位，既符合预期也避免短邮箱被原样保留。
+- **守则**：通知小图标统一用项目自有 drawable，不使用系统隐藏资源；脱敏正则写测试锁定保留位数与隐藏段长度。
+
+## E-176：更新检查在仓库未发布 Release 时只报 HTTP 404（已解决）
+
+- **现象**：应用内「检查更新」提示失败，GitHub API 返回 HTTP 404；自动检查静默失败。
+- **原因**：仓库 `where-dream-begin/xike` 尚未发布任何 Release 或 tag，`repos/{owner}/{repo}/releases/latest` 必然 404；原逻辑把 404 当普通网络错误。
+- **解决方法**：Release 接口 404 时回退 tags 接口取最高 `vX.Y.Z` 语义化 tag；没有 Release/tag 时给出明确文案，引导作者发布 Release（附 APK 资产）。真正的在线更新仍需先发布至少一个 Release 并上传 APK。
+- **守则**：任何依赖远端发布状态的自动检查功能，先确认远端是否已有 Release/tag；对 404 与网络超时要区分提示，并提供可行降级路径。

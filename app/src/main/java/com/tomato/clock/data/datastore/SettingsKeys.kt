@@ -53,4 +53,14 @@ object SettingsKeys {
     val STRICT_MODE_ENABLED = booleanPreferencesKey("strict_mode_enabled")
     // 0.4.2 支付后自动记账（通知监听 / 无障碍读到支付宝·微信付款成功即入账）
     val AUTO_RECORD_ENABLED = booleanPreferencesKey("auto_record_enabled")
+    // 0.4.23：自动记账通道健康度
+    val PAYMENT_LAST_CAPTURE_AT = longPreferencesKey("payment_last_capture_at")
+    val PAYMENT_LAST_CAPTURE_CHANNEL = stringPreferencesKey("payment_last_capture_channel")
+    val PAYMENT_LAST_CAPTURE_NOTE = stringPreferencesKey("payment_last_capture_note")
+    val PAYMENT_AUTO_RECORD_COUNT = intPreferencesKey("payment_auto_record_count")
+    // 0.4.23：自动检测更新与大陆镜像优先
+    val UPDATE_AUTO_CHECK = booleanPreferencesKey("update_auto_check")
+    val UPDATE_MIRROR_FIRST = booleanPreferencesKey("update_mirror_first")
+    val UPDATE_LAST_CHECK_AT = longPreferencesKey("update_last_check_at")
+    val UPDATE_LAST_NOTIFIED_VERSION = stringPreferencesKey("update_last_notified_version")
 }

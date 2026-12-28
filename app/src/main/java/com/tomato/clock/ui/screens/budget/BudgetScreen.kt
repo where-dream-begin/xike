@@ -721,6 +721,35 @@ fun BudgetScreen(onClose: () -> Unit, onOpenBudgetAi: (() -> Unit)? = null) {
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    // 0.4.23：通道健康度看板——避免自动记账静默失效
+                    val notifOn = isNotificationListenerEnabled(context)
+                    val accOn = isAutoRecordAccessibilityEnabled(context)
+                    Text(
+                        "通道健康度：通知使用权${if (notifOn) "已授权" else "未授权"} · 无障碍${if (accOn) "已开启" else "未开启"}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (settings.autoRecordEnabled && !notifOn && !accOn) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurface
+                    )
+                    if (settings.paymentLastCaptureAt > 0) {
+                        Text(
+                            "最近捕获：" + SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+                                .format(Date(settings.paymentLastCaptureAt)) +
+                                " · ${settings.paymentLastCaptureChannel} · ${settings.paymentLastCaptureNote}" +
+                                " · 累计 ${settings.paymentAutoRecordCount} 笔",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            if (settings.autoRecordEnabled && !notifOn && !accOn)
+                                "自动记账已开启但两个通道都未授权，当前无法捕获支付记录。"
+                            else
+                                "尚未捕获到支付记录；若已授权仍长时间无记录，可能是系统清理了后台服务，请检查电池白名单。",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -728,4 +757,20 @@ fun BudgetScreen(onClose: () -> Unit, onOpenBudgetAi: (() -> Unit)? = null) {
             }
         )
     }
+}
+
+/** 0.4.23：通知监听通道是否已授权 */
+private fun isNotificationListenerEnabled(context: android.content.Context): Boolean {
+    val flat = runCatching {
+        Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners")
+    }.getOrNull().orEmpty()
+    return flat.split(':').any { it.startsWith(context.packageName + "/") }
+}
+
+/** 0.4.23：自动记账无障碍服务是否已开启 */
+private fun isAutoRecordAccessibilityEnabled(context: android.content.Context): Boolean {
+    val flat = runCatching {
+        Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+    }.getOrNull().orEmpty()
+    return flat.split(':').any { it.contains("PaymentAccessibilityService") }
 }

@@ -134,8 +134,8 @@ fun SettingsScreen(onClose: () -> Unit, onOpenHealth: (() -> Unit)? = null) {
         healthGranted = ok
         scope.launch {
             container.settingsRepository.setHealthConnectEnabled(ok)
-            WakeCheckScheduler.scheduleNext(context)
-            com.tomato.clock.service.health.HealthSyncScheduler.scheduleNext(context)
+            // 0.4.23：健康开关变化统一走排程中枢
+            com.tomato.clock.service.schedule.SystemScheduleHub.resyncAll(context, "health_connect_toggle")
             healthNotice = if (ok) "已授权健康读取，睡眠/步数/心率/卡路里会自动同步" else "未获得读取权限，健康同步保持关闭"
         }
     }
@@ -153,6 +153,8 @@ fun SettingsScreen(onClose: () -> Unit, onOpenHealth: (() -> Unit)? = null) {
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             BackupSection(vm)
+            // 0.4.23：版本更新检查（自动检查 + 大陆镜像优先）
+            UpdateSection(appVersion = appVersion)
 
             // —— 0.4.2 严格模式（与首页共用同一张开关卡片） ——
             GlassSectionHead("严格模式")
@@ -490,9 +492,8 @@ fun SettingsScreen(onClose: () -> Unit, onOpenHealth: (() -> Unit)? = null) {
                             GlassOutlineButton(text = "断开", onClick = {
                                 scope.launch {
                                     container.settingsRepository.setHealthConnectEnabled(false)
-                                    WakeCheckScheduler.scheduleNext(context)
-                                    // 0.4.20：断开时必须一并取消后台健康同步闹钟，否则仍会每 30 分钟空跑
-                                    com.tomato.clock.service.health.HealthSyncScheduler.scheduleNext(context)
+                                    // 0.4.23：断开时由排程中枢统一取消起床检查与后台健康同步闹钟
+                                    com.tomato.clock.service.schedule.SystemScheduleHub.resyncAll(context, "health_connect_off")
                                     healthGranted = false
                                     healthNotice = "已关闭健康自动同步"
                                 }
@@ -536,8 +537,8 @@ fun SettingsScreen(onClose: () -> Unit, onOpenHealth: (() -> Unit)? = null) {
                                 onClick = {
                                     scope.launch {
                                         container.settingsRepository.setDayEndHour(hour)
-                                        // 0.4.20：日界线变化后立即重排总结/重排兜底闹钟，不等下次重启
-                                        com.tomato.clock.service.reminder.SummaryAlarmReceiver.scheduleNext(context)
+                                        // 0.4.23：日界线变化后统一由排程中枢重排总结/重排兜底等全部系统闹钟
+                                        com.tomato.clock.service.schedule.SystemScheduleHub.resyncAll(context, "day_end_hour")
                                     }
                                 },
                                 active = settings.dayEndHour == hour,

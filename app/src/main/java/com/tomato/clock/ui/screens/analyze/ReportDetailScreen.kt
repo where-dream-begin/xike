@@ -89,7 +89,8 @@ fun ReportDetailScreen(date: String?, onClose: () -> Unit, onOpenSplit: (Long) -
                 planRepository = container.pomodoroContainer.goalPlanRepository,
                 knowledgeRepository = container.pomodoroContainer.knowledgeRepository,
                 replanLogRepository = container.pomodoroContainer.replanLogRepository
-            )
+            ),
+            budgetRepository = container.budgetContainer.budgetRepository
         )
     }
     val busy by vm.isBusy.collectAsState()

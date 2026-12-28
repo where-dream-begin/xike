@@ -41,5 +41,15 @@ data class AppSettings(
     /** 0.4.2 严格模式：未完成今日待办前固定应用、禁止退出（0.4.4 起往期遗留不拦人） */
     val strictModeEnabled: Boolean = false,
     /** 0.4.2 支付后自动记账（通知监听 + 无障碍两条通道，默认关闭） */
-    val autoRecordEnabled: Boolean = false
+    val autoRecordEnabled: Boolean = false,
+    /** 0.4.23：自动记账通道健康度——最近一次成功捕获的时间/渠道/脱敏摘要与累计笔数 */
+    val paymentLastCaptureAt: Long = 0,
+    val paymentLastCaptureChannel: String = "",
+    val paymentLastCaptureNote: String = "",
+    val paymentAutoRecordCount: Int = 0,
+    /** 0.4.23：自动检测更新与大陆镜像优先 */
+    val updateAutoCheck: Boolean = true,
+    val updateMirrorFirst: Boolean = true,
+    val updateLastCheckAt: Long = 0,
+    val updateLastNotifiedVersion: String = ""
 )

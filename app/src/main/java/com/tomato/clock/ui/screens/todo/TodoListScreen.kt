@@ -161,6 +161,8 @@ fun TodoListScreen(
     var splitTarget by remember { mutableStateOf<TodoUiItem?>(null) }
     // 0.4.22：循环待办默认堆叠为一张卡，可单独展开查看全部轮次
     var expandedCycleGroups by remember { mutableStateOf(setOf<Long>()) }
+    // 0.4.23：删除整个循环前二次确认（明确告知会同时删掉其余轮次）
+    var deleteCycleRequest by remember { mutableStateOf<Pair<Long, Int>?>(null) }
     // 2026-12-27 v10.1：AI 拆解前自动追问（输入缺少时间线索时）
     var clarifyInput by remember { mutableStateOf<String?>(null) }
     var quickInput by remember { mutableStateOf("") }
@@ -251,7 +253,12 @@ fun TodoListScreen(
                 }
             },
             onDelete = { vm.delete(item.id) },
-            onDeleteCycle = item.cycleGroupId?.let { gid -> { vm.deleteCycle(gid) } },
+            onDeleteCycle = item.cycleGroupId?.let { gid ->
+                {
+                    val total = todos.count { it.cycleGroupId == gid }
+                    deleteCycleRequest = gid to total
+                }
+            },
             onSplitCycle = if (item.cycleTotal <= 1 && item.status == 0 &&
                 item.estimatedMinutes > TodoCycleSplitter.MIN_FOCUS_MINUTES
             ) ({ splitTarget = item }) else null,
@@ -506,6 +513,28 @@ fun TodoListScreen(
             onSubmit = { focus, rest ->
                 vm.splitIntoCycle(target.id, focus, rest)
                 splitTarget = null
+            }
+        )
+    }
+    // 0.4.23：循环规则说明 + 整组删除确认，减少误操作后的困惑
+    deleteCycleRequest?.let { (gid, total) ->
+        AlertDialog(
+            onDismissRequest = { deleteCycleRequest = null },
+            title = { Text("删除整个循环？") },
+            text = {
+                Text(
+                    "当前循环共 $total 轮，删除后会同时移除全部 $total 条轮次待办（包括已完成和未完成的轮次），且不可恢复。\n\n" +
+                        "如果只想跳过其中一轮，请先展开循环，再在对应轮次上选择「仅删除本轮」（剩余轮次会自动重排编号）。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    deleteCycleRequest = null
+                    vm.deleteCycle(gid)
+                }) { Text("删除整个循环") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCycleRequest = null }) { Text("取消") }
             }
         )
     }

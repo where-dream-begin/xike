@@ -71,6 +71,23 @@ class PaymentCaptureParserTest {
     }
 
     @Test
+    fun masksSensitiveInfoInMerchantAndNote() {
+        val phone = PaymentCaptureParser.parse(
+            PaymentCaptureParser.PKG_ALIPAY, "支付成功 ¥20.00 收款方：13812345678"
+        )!!
+        assertEquals("138****5678", phone.merchant)
+        assertEquals("自动记账·支付宝·138****5678", PaymentCaptureParser.noteOf(phone))
+
+        val card = PaymentCaptureParser.parse(
+            PaymentCaptureParser.PKG_WECHAT, "支付成功 ¥88.00 商户：6222021234567890123"
+        )!!
+        assertEquals("6222 **** 0123", card.merchant)
+
+        assertEquals("ab***@example.com", PaymentCaptureParser.maskSensitive("abc@example.com"))
+        assertEquals("瑞幸咖啡", PaymentCaptureParser.maskSensitive("瑞幸咖啡"))
+    }
+
+    @Test
     fun extractsAmountInSeveralWays() {
         assertEquals(1200L, PaymentCaptureParser.extractAmountCents("支付成功 ¥12.00"))
         assertEquals(1500L, PaymentCaptureParser.extractAmountCents("支付成功 15 元"))

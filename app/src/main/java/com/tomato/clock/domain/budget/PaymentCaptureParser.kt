@@ -52,13 +52,14 @@ object PaymentCaptureParser {
         val cents = extractAmountCents(content) ?: return null
         // 「收款到账」是收入；注意不能只看「收款」二字——付款通知里也常有「收款方：xxx」
         val isExpense = INCOME_WORDS.none { content.contains(it) }
-        val merchant = extractMerchant(content).ifBlank { channel }
+        val extracted = extractMerchant(content)
+        val merchant = maskSensitive(extracted).ifBlank { channel }
         return PaymentCapture(
             amountCents = cents,
             isExpense = isExpense,
             merchant = merchant,
             channel = channel,
-            category = if (isExpense) BudgetDraftParser.inferCategory(merchant, true) else "其他"
+            category = if (isExpense) BudgetDraftParser.inferCategory(extracted.ifBlank { channel }, true) else "其他"
         )
     }
 
@@ -77,6 +78,20 @@ object PaymentCaptureParser {
         return ""
     }
 
-    /** 入库备注：一眼能看出是自动记的，便于用户核对或删除 */
-    fun noteOf(capture: PaymentCapture): String = "自动记账·${capture.channel}·${capture.merchant}".take(100)
+    /** 0.4.23：隐私脱敏——抹除银行卡号/身份证/手机号/邮箱中间段，只保留可识别的前后缀 */
+    private val BANK_CARD = Regex("""(?<!\d)(\d{4})\d{6,11}(\d{4})(?!\d)""")
+    private val PHONE = Regex("""(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)""")
+    private val EMAIL = Regex("""([A-Za-z0-9._%+-]{1,2})[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})""")
+
+    fun maskSensitive(raw: String): String {
+        if (raw.isEmpty()) return raw
+        var s = BANK_CARD.replace(raw) { "${it.groupValues[1]} **** ${it.groupValues[2]}" }
+        s = PHONE.replace(s) { "${it.groupValues[1]}****${it.groupValues[2]}" }
+        s = EMAIL.replace(s) { "${it.groupValues[1]}***@${it.groupValues[2]}" }
+        return s.trim()
+    }
+
+    /** 入库备注：一眼能看出是自动记的，便于用户核对或删除（入库前统一做隐私脱敏） */
+    fun noteOf(capture: PaymentCapture): String =
+        "自动记账·${capture.channel}·${maskSensitive(capture.merchant)}".take(100)
 }

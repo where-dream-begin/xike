@@ -41,7 +41,23 @@ class DailySummaryGenerator(private val aiClient: AiClient) {
                     "复习 ${s.cardsReviewed} 张卡片，拍摄 ${s.photosTaken} 张笔记。"
             )
         }
+        val yuan = { c: Long -> com.tomato.clock.domain.budget.BudgetCalc.centsToYuanDisplay(c) }
+        val budgetLine = if (facts.budgetTodayExpenseCents > 0 || facts.budgetMonthExpenseCents != null) {
+            buildString {
+                append("今日支出 ¥").append(yuan(facts.budgetTodayExpenseCents))
+                val month = facts.budgetMonthExpenseCents
+                val limit = facts.budgetMonthLimitCents
+                if (month != null && limit != null && limit > 0) {
+                    val pct = (month * 100 / limit).coerceAtLeast(0)
+                    append("，本月已用 ¥").append(yuan(month)).append(" / 限额 ¥").append(yuan(limit)).append("（$pct%）")
+                } else if (month != null) {
+                    append("，本月已用 ¥").append(yuan(month))
+                }
+                append("。")
+            }
+        } else ""
         val overall = "今天完成 ${facts.todoCompleted} 个待办，专注 ${facts.focusMinutes} 分钟。" +
+            budgetLine +
             if (facts.todoCompleted == 0) "还没有记录，明天继续加油。" else "继续保持节奏。"
         return subjects to overall
     }
@@ -76,8 +92,21 @@ class DailySummaryGenerator(private val aiClient: AiClient) {
                 "\"focusMinutes\":${s.focusMinutes},\"cardsReviewed\":${s.cardsReviewed}," +
                 "\"photosTaken\":${s.photosTaken}}"
         }
+        val yuan = { c: Long -> com.tomato.clock.domain.budget.BudgetCalc.centsToYuanDisplay(c) }
+        val budget = buildString {
+            if (facts.budgetTodayExpenseCents > 0) append("；今日支出 ¥${yuan(facts.budgetTodayExpenseCents)}")
+            val month = facts.budgetMonthExpenseCents
+            val limit = facts.budgetMonthLimitCents
+            if (month != null && limit != null && limit > 0) {
+                val pct = (month * 100 / limit).coerceAtLeast(0)
+                append("；本月已用 ¥${yuan(month)} / 限额 ¥${yuan(limit)}（占比 $pct%）")
+            } else if (month != null) {
+                append("；本月已用 ¥${yuan(month)}")
+            }
+        }
         return "日期 ${facts.date}：完成待办 ${facts.todoCompleted} 个，专注 ${facts.focusMinutes} 分钟，" +
-            "复习卡片 ${facts.cardsReviewed} 张，拍照 ${facts.photosTaken} 张。分学科数据：[$subjects]"
+            "复习卡片 ${facts.cardsReviewed} 张，拍照 ${facts.photosTaken} 张$budget。分学科数据：[$subjects]" +
+            if (budget.isNotEmpty()) "。请在 overallSummary 中用一句话点评今天的学习投入与消费是否平衡。" else ""
     }
 
     companion object {

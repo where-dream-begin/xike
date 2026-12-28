@@ -32,7 +32,9 @@ class SummaryViewModel(
     /** 025 T3：014 生成链成功后串接 ButlerReview（null=旧调用兼容，不追加） */
     private val butlerReviewRunner: ButlerReviewRunner? = null,
     /** 2026-12-27：每日总结负反馈——估能力、修正时长、重排明日知识点任务（null=不启用） */
-    private val planFeedbackRunner: com.tomato.clock.domain.goal.DailyPlanFeedbackRunner? = null
+    private val planFeedbackRunner: com.tomato.clock.domain.goal.DailyPlanFeedbackRunner? = null,
+    /** 0.4.23：预算联动——把当日支出/月限额带入每日总结（null=不读取预算） */
+    private val budgetRepository: com.tomato.clock.data.repository.BudgetRepository? = null
 ) : ViewModel() {
 
     private val busy = MutableStateFlow(false)
@@ -199,13 +201,30 @@ class SummaryViewModel(
                 photosTaken = photos.count { norm(it.subject) == s }
             )
         }
+        // 0.4.23：预算联动——读取当日支出与本月已用/限额（失败不影响总结生成）
+        val budgetRepo = budgetRepository
+        val todayExpense = if (budgetRepo != null) {
+            runCatching { budgetRepo.sumByType(true, start, end) }.getOrDefault(0L)
+        } else 0L
+        val monthKey = java.text.SimpleDateFormat("yyyy-MM", java.util.Locale.CHINA)
+            .format(java.util.Date(start))
+        val monthRange = runCatching { com.tomato.clock.domain.budget.BudgetCalc.monthRange(start) }.getOrNull()
+        val monthExpense = if (budgetRepo != null && monthRange != null) {
+            runCatching { budgetRepo.sumByType(true, monthRange.first, monthRange.second) }.getOrNull()
+        } else null
+        val monthLimit = if (budgetRepo != null) {
+            runCatching { budgetRepo.getMonthlyPlan(monthKey)?.monthlyLimitCents }.getOrNull()
+        } else null
         return DayFacts(
             date = date,
             todoCompleted = completed.size,
             focusMinutes = focusBySubject.values.sum(),
             cardsReviewed = todayLogs.size,
             photosTaken = photos.size,
-            subjects = subjectFacts
+            subjects = subjectFacts,
+            budgetTodayExpenseCents = todayExpense,
+            budgetMonthExpenseCents = monthExpense,
+            budgetMonthLimitCents = monthLimit
         )
     }
 

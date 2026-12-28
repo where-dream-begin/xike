@@ -44,6 +44,8 @@ class PaymentRecorder(
             note = note,
             spentAt = ts
         )
+        // 0.4.23：记录最近捕获时间/渠道/脱敏摘要，供自动记账通道健康度看板展示
+        runCatching { settingsRepository.markPaymentCapture(capture.channel, note, ts) }
         lastKey = key
         lastAt = ts
         true

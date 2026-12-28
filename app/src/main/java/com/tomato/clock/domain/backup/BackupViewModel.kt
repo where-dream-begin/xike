@@ -19,11 +19,17 @@ class BackupViewModel(private val context: Context) : ViewModel() {
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message
 
-    fun exportBackup(uriString: String) {
+    /** 0.4.23：选中了加密备份且尚未输入口令时置 true，由界面弹口令框 */
+    private val _needsPassword = MutableStateFlow(false)
+    val needsPassword: StateFlow<Boolean> = _needsPassword
+    private var pendingEncryptedImportUri: String? = null
+
+    fun exportBackup(uriString: String, password: String? = null) {
         viewModelScope.launch {
             val cache = File(context.cacheDir, "backup_tmp.zip")
-            val result = context.appContainer.backupManager.exportTo(cache)
+            val result = context.appContainer.backupManager.exportTo(cache, password)
             if (!result.success) {
+                cache.delete()
                 _message.value = result.message
                 return@launch
             }
@@ -35,11 +41,12 @@ class BackupViewModel(private val context: Context) : ViewModel() {
                     cache.delete()
                 }.isSuccess
             }
+            if (!copied) cache.delete()
             _message.value = if (copied) result.message else "导出失败：无法写入所选位置"
         }
     }
 
-    fun importBackup(uriString: String) {
+    fun importBackup(uriString: String, password: String? = null) {
         viewModelScope.launch {
             val cache = File(context.cacheDir, "backup_tmp.zip")
             val staged = withContext(Dispatchers.IO) {
@@ -53,13 +60,33 @@ class BackupViewModel(private val context: Context) : ViewModel() {
                 _message.value = "备份文件无效：无法读取所选文件"
                 return@launch
             }
-            val result = context.appContainer.backupManager.importFrom(cache)
+            val manager = context.appContainer.backupManager
+            if (password.isNullOrBlank() && manager.isEncryptedBackup(cache)) {
+                cache.delete()
+                pendingEncryptedImportUri = uriString
+                _needsPassword.value = true
+                return@launch
+            }
+            val result = manager.importFrom(cache, password)
             cache.delete()
             _message.value = when (result) {
                 is BackupManager.ImportResult.Success -> result.message
                 is BackupManager.ImportResult.Failure -> result.message
             }
         }
+    }
+
+    /** 提交加密备份口令后重试导入（口令为空时直接取消） */
+    fun submitImportPassword(password: String) {
+        val uri = pendingEncryptedImportUri
+        pendingEncryptedImportUri = null
+        _needsPassword.value = false
+        if (uri != null && password.isNotEmpty()) importBackup(uri, password)
+    }
+
+    fun cancelImportPassword() {
+        pendingEncryptedImportUri = null
+        _needsPassword.value = false
     }
 
     fun dismissMessage() {

@@ -27,7 +27,11 @@ data class DayFacts(
     val focusMinutes: Int,
     val cardsReviewed: Int,
     val photosTaken: Int,
-    val subjects: List<SubjectFacts>
+    val subjects: List<SubjectFacts>,
+    /** 0.4.23：预算联动——当日支出（分）、本月已用（分，null=无预算数据）、月度限额（分，null=未设限额） */
+    val budgetTodayExpenseCents: Long = 0L,
+    val budgetMonthExpenseCents: Long? = null,
+    val budgetMonthLimitCents: Long? = null
 )
 
 data class SubjectFacts(

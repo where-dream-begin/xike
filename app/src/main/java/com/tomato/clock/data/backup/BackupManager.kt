@@ -23,10 +23,12 @@ class BackupManager(
     data class ExportResult(val success: Boolean, val message: String)
 
     /** 导出 zip 到目标 OutputStream 的源头文件（SAF：先写缓存文件再拷贝到目标 uri） */
-    suspend fun exportTo(cacheFile: File): ExportResult = withContext(Dispatchers.IO) {
+    suspend fun exportTo(cacheFile: File, password: String? = null): ExportResult = withContext(Dispatchers.IO) {
+        val encrypt = !password.isNullOrBlank()
+        val plainFile = if (encrypt) File(cacheFile.parentFile, cacheFile.name + ".plain.tmp") else cacheFile
         try {
             val dto = collectDto()
-            ZipOutputStream(cacheFile.outputStream().buffered()).use { zip ->
+            ZipOutputStream(plainFile.outputStream().buffered()).use { zip ->
                 zip.putNextEntry(ZipEntry("backup.json"))
                 zip.write(json.encodeToString(BackupFileDto.serializer(), dto).toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
@@ -37,12 +39,24 @@ class BackupManager(
                     zip.closeEntry()
                 }
             }
+            if (encrypt) {
+                // 0.4.23：用口令加密整包 ZIP（PBKDF2 + AES-GCM），口令只驻留内存
+                BackupCipher.encryptFile(plainFile, cacheFile, password!!)
+                plainFile.delete()
+            }
             settingsRepository.markBackupExported(System.currentTimeMillis())
-            ExportResult(true, "导出成功：${dto.todos.size} 条待办、${dto.notePhotos.size} 张笔记")
+            ExportResult(
+                true,
+                "导出成功${if (encrypt) "（已加密）" else ""}：${dto.todos.size} 条待办、${dto.notePhotos.size} 张笔记"
+            )
         } catch (e: Exception) {
+            if (plainFile != cacheFile) plainFile.delete()
             ExportResult(false, "导出失败：${e.message}")
         }
     }
+
+    /** 0.4.23：判断所选文件是否为口令加密备份（供导入流程决定是否弹口令框） */
+    fun isEncryptedBackup(zipFile: File): Boolean = BackupCipher.isEncrypted(zipFile)
 
     private suspend fun collectDto(): BackupFileDto {
         val db = database
@@ -108,11 +122,29 @@ class BackupManager(
         data class Failure(val message: String) : ImportResult
     }
 
-    /** 导入：单事务；失败全回滚 */
-    suspend fun importFrom(zipFile: File): ImportResult = withContext(Dispatchers.IO) {
+    /** 导入：单事务；失败全回滚。加密备份需传入导出时设置的口令 */
+    suspend fun importFrom(zipFile: File, password: String? = null): ImportResult = withContext(Dispatchers.IO) {
+        if (!BackupCipher.isEncrypted(zipFile)) return@withContext importPlainZip(zipFile)
+        if (password.isNullOrBlank()) {
+            return@withContext ImportResult.Failure("该备份已加密，请输入导出时设置的口令")
+        }
+        val temp = File(zipFile.parentFile, zipFile.name + ".dec.tmp")
+        try {
+            try {
+                BackupCipher.decryptFile(zipFile, temp, password)
+            } catch (e: Exception) {
+                return@withContext ImportResult.Failure("口令错误或备份已损坏，无法解密")
+            }
+            importPlainZip(temp)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private suspend fun importPlainZip(zipFile: File): ImportResult {
         var backup: BackupFileDto? = null
         val photoFiles = mutableMapOf<String, ByteArray>()
-        try {
+        return try {
             ZipInputStream(zipFile.inputStream().buffered()).use { zip ->
                 var entry: ZipEntry? = zip.nextEntry
                 var entryCount = 0
@@ -141,13 +173,12 @@ class BackupManager(
                     entry = zip.nextEntry
                 }
             }
-            val dto = backup ?: return@withContext ImportResult.Failure("备份文件无效：缺少 backup.json")
-            if (dto.schemaVersion != 1) return@withContext ImportResult.Failure("备份版本不兼容（schema=${dto.schemaVersion}）")
+            val dto = backup ?: return ImportResult.Failure("备份文件无效：缺少 backup.json")
+            if (dto.schemaVersion != 1) return ImportResult.Failure("备份版本不兼容（schema=${dto.schemaVersion}）")
 
             restore(dto, photoFiles)
-            // 0.4.20：恢复后同步系统侧派生状态——总结/重排闹钟按恢复后的时间重排，桌面小组件立即刷新
-            runCatching { com.tomato.clock.service.reminder.SummaryAlarmReceiver.scheduleNext(context) }
-            runCatching { com.tomato.clock.widget.WidgetUpdater.refreshIfChanged(context) }
+            // 0.4.23：恢复后统一通过排程中枢同步总结闹钟/健康排程/小组件
+            runCatching { com.tomato.clock.service.schedule.SystemScheduleHub.resyncAll(context, "backup_restore") }
             ImportResult.Success(
                 "恢复完成：${dto.todos.size} 条待办、${dto.notePhotos.size} 张照片、" +
                     "${dto.goals.size} 个目标、${dto.workspaceDocs.size} 份资料。" +

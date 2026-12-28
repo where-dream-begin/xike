@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="app">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>待办 · 习刻</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .phone { box-sizing: border-box; max-width: 390px; min-height: 100vh; margin: 0 auto; display: flex; flex-direction: column; background: var(--color-bg); }
+  .screen-body { flex: 1; display: grid; align-content: start; }
+  .todo { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: var(--space-3); align-items: start; padding: var(--space-4) 0; border-bottom: var(--rule-thin) solid var(--color-line); }
+  .box { width: 18px; height: 18px; margin-top: 3px; border: var(--rule-mid) solid var(--color-line-strong); border-radius: var(--radius-sm); display: grid; place-items: center; flex: none; }
+  .box.is-done { background: var(--color-primary); border-color: var(--color-primary); color: var(--color-primary-ink); }
+  .box svg { width: 12px; height: 12px; }
+  .todo-main { display: grid; gap: 6px; min-width: 0; }
+  .todo-title { margin: 0; font: var(--weight-bold) var(--text-lg)/1.4 var(--font-serif); color: var(--color-text); }
+  .todo-title.is-done { color: var(--color-muted); text-decoration: line-through; text-decoration-color: var(--color-accent); }
+  .todo-side { display: grid; justify-items: end; gap: 6px; }
+  .pri { font: var(--text-xs)/1 var(--font-sans); letter-spacing: 0.1em; }
+  .pri-hi { color: var(--color-accent); }
+  .pri-md { color: var(--color-warning); }
+  .pri-lo { color: var(--color-muted); }
+</style>
+</head>
+<body class="paper">
+<div class="phone">
+  <header class="topbar">
+    <button class="btn btn-ghost btn-icon" aria-label="返回"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <span class="topbar-title">待办</span>
+    <button class="btn btn-ghost btn-icon" aria-label="AI 生成"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3l1.8 4.7L18.5 9l-4.7 1.8L12 15.5l-1.8-4.7L5.5 9l4.7-1.3L12 3z"/><path d="M18 15l.9 2.3 2.1.7-2.1.7L18 21l-.9-2.3-2.1-.7 2.1-.7L18 15z"/></svg></button>
+  </header>
+
+  <main class="screen-body">
+    <div class="segmented" role="tablist" aria-label="筛选">
+      <button class="tab" role="tab" aria-selected="true">全部 5</button>
+      <button class="tab" role="tab" aria-selected="false">今日 3</button>
+      <button class="tab" role="tab" aria-selected="false">已完成 2</button>
+    </div>
+
+    <aside class="notice notice-success">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 13l4 4L19 7"/></svg>
+      <p class="notice-title">AI 已生成 2 条待办</p>
+      <p class="notice-text">按截止时间与优先级排好序了，可直接开跑。</p>
+      <span class="notice-action"><button class="btn btn-sm btn-ghost">查看</button></span>
+    </aside>
+
+    <section>
+      <div class="section-head"><h2 class="h3">今日清单</h2><span class="meta">2026-12-26</span></div>
+      <div>
+        <div class="todo">
+          <span class="box is-done"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="M5 13l4 4L19 7"/></svg></span>
+          <div class="todo-main">
+            <p class="todo-title is-done">今晚复习作业</p>
+            <p class="meta"><span>英语</span><span class="sep"></span><span class="num">30 分钟</span><span class="sep"></span><span class="num">19:30</span></p>
+          </div>
+          <div class="todo-side"><span class="tag tag-info">AI</span><span class="pri pri-md">中</span></div>
+        </div>
+        <div class="todo">
+          <span class="box"></span>
+          <div class="todo-main">
+            <p class="todo-title">背单词数学 · 第 12 单元</p>
+            <p class="meta"><span>综合</span><span class="sep"></span><span class="num">30 分钟</span><span class="sep"></span><span>专注中</span></p>
+          </div>
+          <div class="todo-side"><span class="tag tag-accent">进行中</span><span class="pri pri-hi">高</span></div>
+        </div>
+        <div class="todo">
+          <span class="box"></span>
+          <div class="todo-main">
+            <p class="todo-title">整理错题本 · 函数专题</p>
+            <p class="meta"><span>数学</span><span class="sep"></span><span class="num">45 分钟</span><span class="sep"></span><span>今晚截止</span></p>
+          </div>
+          <div class="todo-side"><span class="tag">待办</span><span class="pri pri-hi">高</span></div>
+        </div>
+        <div class="todo">
+          <span class="box"></span>
+          <div class="todo-main">
+            <p class="todo-title">读《深度学习导论》第 3 章</p>
+            <p class="meta"><span>阅读</span><span class="sep"></span><span class="num">50 分钟</span></p>
+          </div>
+          <div class="todo-side"><span class="tag tag-info">AI</span><span class="pri pri-lo">低</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head"><h2 class="h3">快速添加</h2></div>
+      <div class="input-group" style="margin-top:var(--space-3);">
+        <input class="input" placeholder="要做什么？例：背单词 30 分钟" aria-label="待办内容">
+        <button class="btn">记下</button>
+      </div>
+      <p class="hint" style="margin-top:var(--space-2);">按回车直接保存；说「AI 帮我排」可以自动生成清单。</p>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <a href="pomodoro.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/></svg>番茄钟</a>
+    <a href="todos.html" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>待办</a>
+    <a href="sleep.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 14a8 8 0 1 1-9.9-9.9A7 7 0 0 0 20 14z"/></svg>作息</a>
+    <a href="dashboard.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>看板</a>
+  </nav>
+</div>
+</body>
+</html>

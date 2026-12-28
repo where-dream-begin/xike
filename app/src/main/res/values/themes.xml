@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.Tomato" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <!-- 冷启动窗口底色跟纸色一致，避免深色/浅色切换时闪白。 -->
+        <item name="android:windowBackground">#F5F1E8</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

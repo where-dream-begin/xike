@@ -1,0 +1,132 @@
+package com.tomato.clock.domain.lecture
+
+import kotlinx.serialization.Serializable
+
+/**
+ * 0.4.0 讲题画布：图形不再是每步一张快照，而是一组带 id 的几何对象（点/线/面/圆/角）。
+ * 讲解过程中由「构造指令」逐步加到同一张图上，于是能讲到哪画到哪、后续步骤在原图上接着画。
+ *
+ * [ScenePoint] 同时承担平面点与立体顶点：z 非 0 或 [LectureScene.dim] == 3 时交给 3D 渲染。
+ */
+@Serializable
+data class ScenePoint(
+    val id: String,
+    val x: Double = 0.0,
+    val y: Double = 0.0,
+    val z: Double = 0.0,
+    val label: String = "",
+    /** 内部辅助点（平行/垂直指令算出来的方向点）：只用来定方向，不画出来 */
+    val aux: Boolean = false
+)
+
+/** kind：segment 线段 / line 直线（渲染时裁剪到视口）/ ray 射线；style：solid 实线 / dashed 虚线（立体图的被遮挡棱） */
+@Serializable
+data class SceneLine(
+    val id: String,
+    val from: String,
+    val to: String,
+    val kind: String = "segment",
+    val style: String = "solid"
+)
+
+@Serializable
+data class ScenePolygon(
+    val id: String,
+    val points: List<String> = emptyList(),
+    val style: String = "fill"
+)
+
+@Serializable
+data class SceneCircle(
+    val id: String,
+    val center: String,
+    val radius: Double = 1.0
+)
+
+/** 角标记：顶点 + 两边上的点，用于「念到哪个角就高亮哪个角」 */
+@Serializable
+data class SceneAngle(
+    val id: String,
+    val vertex: String,
+    val from: String,
+    val to: String,
+    val label: String = ""
+)
+
+/**
+ * 一条构造指令。字段是扁平的（不搞多态序列化），因为大模型直接产出 JSON，
+ * 扁平结构容错更好，也方便在提示词里给例子。
+ *
+ * 支持的 op：
+ * point / segment / line / ray / polygon / circle /
+ * midpoint / parallel / perpendicular / intersect / foot / angle / label
+ */
+@Serializable
+data class SceneOp(
+    val op: String = "",
+    val id: String = "",
+    val from: String = "",
+    val to: String = "",
+    val through: String = "",
+    val line: String = "",
+    /** 两个参考点：中点/平行/垂直/交点时作为参考线，也可作为 circle 的通过点 */
+    val of: List<String> = emptyList(),
+    /** 多点多边形顶点顺序 */
+    val ids: List<String> = emptyList(),
+    val vertex: String = "",
+    val x: Double = 0.0,
+    val y: Double = 0.0,
+    val z: Double = 0.0,
+    val radius: Double = 0.0,
+    val label: String = "",
+    val style: String = ""
+)
+
+/**
+ * 一句话一动作：say 是要念的台词，ops 是这句话要加进画面的东西，
+ * focus 是这句话要点亮/着重显示的对象 id（讲完自动降回普通样式）。
+ */
+@Serializable
+data class LectureCue(
+    val say: String = "",
+    val ops: List<SceneOp> = emptyList(),
+    val focus: List<String> = emptyList(),
+    val board: String = ""
+)
+
+/** 整节课共用的基础图：dim=2 平面 / dim=3 立体 */
+@Serializable
+data class LectureScene(
+    val dim: Int = 2,
+    val points: List<ScenePoint> = emptyList(),
+    val lines: List<SceneLine> = emptyList(),
+    val polygons: List<ScenePolygon> = emptyList(),
+    val circles: List<SceneCircle> = emptyList()
+) {
+    val isNotEmpty: Boolean
+        get() = points.isNotEmpty() || lines.isNotEmpty() || polygons.isNotEmpty() || circles.isNotEmpty()
+
+    val isSolid: Boolean
+        get() = dim >= 3 || points.any { it.z != 0.0 }
+}
+
+/** 函数题的可调参数：前端生成滑块，拖动即重算图像与数据卡片 */
+@Serializable
+data class LectureParam(
+    val name: String = "a",
+    val value: Double = 1.0,
+    val min: Double = -5.0,
+    val max: Double = 5.0,
+    val step: Double = 0.5
+) {
+    fun clamp(v: Double): Double = v.coerceIn(min, max)
+
+    /** 吸附到 step，避免拖动出现 2.5000001 这种尾巴 */
+    fun snap(v: Double): Double {
+        val s = if (step > 0.0) step else 0.0
+        if (s <= 0.0) return clamp(v)
+        val steps = ((v - min) / s).toInt()
+        val snapped = min + steps * s
+        return clamp(if (v - snapped > s / 2) snapped + s else snapped)
+    }
+}

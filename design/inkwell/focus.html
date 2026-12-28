@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="app">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>学习桌面 · 习刻</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .phone { box-sizing: border-box; max-width: 390px; min-height: 100vh; margin: 0 auto; position: relative; display: flex; flex-direction: column; background: var(--color-bg); }
+  .screen-body { flex: 1; display: grid; align-content: start; }
+  .focus-time { margin: var(--space-3) 0 0; font: var(--weight-heavy) 72px/1 var(--font-serif); font-variant-numeric: var(--numeric); text-align: center; letter-spacing: 0.02em; }
+  .focus-state { text-align: center; }
+  .wl { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--space-3); }
+  .wl-item { display: grid; justify-items: center; gap: 6px; padding: var(--space-3) 0; border: var(--rule-thin) solid var(--color-line); border-radius: var(--radius-md); background: var(--color-surface); color: var(--color-text); text-decoration: none; }
+  .wl-item i { width: 34px; height: 34px; display: grid; place-items: center; background: var(--color-primary-soft); border-radius: var(--radius-sm); font: var(--weight-bold) var(--text-md)/1 var(--font-serif); font-style: normal; }
+  .wl-item span { font: var(--text-xs)/1.3 var(--font-sans); color: var(--color-muted); }
+  .scrim { position: absolute; inset: 0; background: var(--color-overlay); display: grid; place-items: end center; padding: var(--space-5); z-index: 5; }
+  .scrim .dialog { box-sizing: border-box; width: 100%; max-width: 342px; display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5) var(--space-5); background: var(--color-surface); border-top: var(--rule-thick) solid var(--color-rule); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); }
+  .scrim .dialog-title { margin: 0; font: var(--weight-bold) var(--text-xl)/1.4 var(--font-serif); }
+  .count { font: var(--weight-heavy) var(--text-5xl)/1 var(--font-serif); color: var(--color-accent); font-variant-numeric: var(--numeric); }
+</style>
+</head>
+<body class="paper">
+<div class="phone">
+  <header class="topbar">
+    <button class="btn btn-ghost btn-icon" aria-label="返回"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <span class="topbar-title">学习桌面</span>
+    <span class="tag tag-accent" style="margin-right:8px;">专注中</span>
+  </header>
+
+  <main class="screen-body">
+    <section class="focus-state">
+      <p class="kicker" style="justify-content:center;">第 3 个番茄<span class="sep"></span>背单词数学</p>
+      <p class="focus-time">16:18</p>
+      <p class="meta" style="justify-content:center; margin-top:6px;"><span class="progress-ring" style="--p:65"></span><span>已专注 8:42 · 预计 15:40 结束</span></p>
+    </section>
+
+    <section>
+      <div class="section-head"><h2 class="h3">白名单应用</h2><a href="#">管理 →</a></div>
+      <div class="wl" style="margin-top:var(--space-3);">
+        <a class="wl-item" href="#"><i>词</i><span>百词斩</span></a>
+        <a class="wl-item" href="#"><i>书</i><span>微信读书</span></a>
+        <a class="wl-item" href="#"><i>算</i><span>计算器</span></a>
+        <a class="wl-item" href="#"><i>记</i><span>备忘录</span></a>
+      </div>
+      <p class="hint" style="margin-top:var(--space-2);">专注期间可一键拉起，切出超过 30 秒返回会问你要不要把它加进来。</p>
+    </section>
+
+  </main>
+
+  <div class="scrim">
+    <div class="dialog" role="dialog" aria-modal="true" aria-label="确认退出专注">
+      <div class="dialog-header"><p class="dialog-title">退出本轮专注？</p></div>
+      <div class="dialog-body">
+        <p style="margin:0 0 var(--space-3);text-align:center;"><span class="count">3</span> 秒后可确认</p>
+        <p class="meta" style="justify-content:center;">提前退出本轮番茄将记为<b>放弃</b>，不计入今日番茄。</p>
+      </div>
+      <div class="dialog-footer" style="display:flex;gap:var(--space-3);justify-content:flex-end;">
+        <button class="btn btn-secondary">继续专注</button>
+        <button class="btn btn-danger" disabled>确认退出</button>
+      </div>
+    </div>
+  </div>
+
+  <nav class="tabbar">
+    <a href="pomodoro.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/></svg>番茄钟</a>
+    <a href="todos.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>待办</a>
+    <a href="sleep.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 14a8 8 0 1 1-9.9-9.9A7 7 0 0 0 20 14z"/></svg>作息</a>
+    <a href="dashboard.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>看板</a>
+  </nav>
+</div>
+</body>
+</html>

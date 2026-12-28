@@ -1,0 +1,38 @@
+# Gradle / Kotlin / Android 构建产物与缓存
+.gradle/
+.gradle-home/
+.kotlin/
+build/
+**/build/
+*.iml
+.idea/
+local.properties
+
+# 设备调试与本地工作产物
+.agents-anywhere/
+.dbfix/
+.phone_audit/
+.phone_backup/
+.phone_backup_v046/
+_phone_backup/
+.ptc-lecture-stub/
+.screenshots/
+.test-home/
+.tools/
+.dsh-project-memory/
+**/.dsh-project-memory/
+reference/
+modelsdev/
+undefined/
+
+# 根目录日志、抓取文件、截图、APK 与临时脚本
+/*.log
+/clean_err.txt
+/*.db
+/*.xml
+/phone*.png
+/toolcall-fix-verify.png
+/TomatoClock-*.apk
+/settings_after_048.b64
+/.*.py
+/.dbfix_dump_sql.py

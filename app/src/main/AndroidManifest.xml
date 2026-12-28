@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 0.4.3 严格模式锁定期间自动开勿扰（需用户在系统里授予「勿扰权限」） -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
+
+    <!-- 2026-12-27 0.2.11：AI 管家日历工具（运行时权限，未授权时降级为打开系统日历新建页） -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.WRITE_CALENDAR" />
+
+    <!-- 019：小组件刷新广播的 signature 级自定义权限（权限定义，不计入 uses-permission） -->
+    <permission
+        android:name="com.tomato.clock.permission.WIDGET_REFRESH"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <!-- 024：Termux 0.118.3 的 RunCommandService 以 com.termux.permission.RUN_COMMAND（dangerous，Termux 定义）保护；
+         按 Termux 官方要求调用方需声明并在运行时授予（E-065，000 v1.7 §9.0） -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
+    <!-- 2026-12-26：Health Connect 睡眠读取（Gadgetbridge 经 Health Connect 同步） -->
+    <uses-permission android:name="android.permission.health.READ_SLEEP" />
+    <!-- 2026-12-27：健康页数据卡片（步数 / 心率 / 活动消耗） -->
+    <uses-permission android:name="android.permission.health.READ_STEPS" />
+    <uses-permission android:name="android.permission.health.READ_HEART_RATE" />
+    <uses-permission android:name="android.permission.health.READ_TOTAL_CALORIES_BURNED" />
+    <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND" />
+
+    <application
+        android:name=".TomatoApplication"
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Tomato">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 0.4.16 AI 讲题全分辨率拍照：cache/camera 下的临时 JPG 交给系统相机写入 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <service
+            android:name=".service.focus.FocusForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="番茄钟专注计时保活" />
+        </service>
+
+        <receiver android:name=".service.reminder.ReminderReceiver" android:exported="false" />
+        <receiver android:name=".service.reminder.BootReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".service.reminder.SummaryAlarmReceiver" android:exported="false" />
+        <!-- 016 超支提醒（000 §9.0：本模块新增权限 0 条） -->
+        <receiver android:name=".service.reminder.BudgetAlertReceiver" android:exported="false" />
+        <!-- 036：/终端命令 提醒类任务（Termux am broadcast → 应用内通知，不依赖 Termux:API） -->
+        <!-- 2026-12-26：起床识别 + 睡眠分析 -->
+        <receiver android:name=".service.health.WakeAnalyzeReceiver" android:exported="false" />
+        <!-- 2026-12-27：健康数据后台同步（每 30 分钟） -->
+        <receiver android:name=".service.health.HealthSyncReceiver" android:exported="false" />
+        <!-- 2026-12-27 0.2.11：AI set_alarm 设置的闹钟到点通知 -->
+        <receiver android:name=".service.chat.ChatAlarmReceiver" android:exported="false" />
+        <activity
+            android:name=".service.health.HealthPermissionActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Tomato">
+            <intent-filter>
+                <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+            </intent-filter>
+            <!-- Android 14+（本机 Android 17）：Health Connect 校验该 rationale 入口，缺失会直接结束授权页 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+            </intent-filter>
+        </activity>
+        <receiver android:name=".service.reminder.TermuxReminderReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.tomato.clock.action.TERMUX_REMINDER" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".widget.TomatoWidgetReceiver"
+            android:exported="true"
+            android:label="习刻">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/tomato_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WidgetRefreshReceiver"
+            android:exported="true"
+            android:permission="com.tomato.clock.permission.WIDGET_REFRESH" />
+
+        <!-- 0.4.2 预算 AI：支付后自动记账（两条通道可独立授权，都只在支付宝/微信内解析文案） -->
+        <service
+            android:name=".service.budget.PaymentNotificationListener"
+            android:exported="true"
+            android:label="@string/auto_record_service_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+        <service
+            android:name=".service.budget.PaymentAccessibilityService"
+            android:exported="true"
+            android:label="@string/auto_record_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_payment_config" />
+        </service>
+
+        <!-- 0.4.3 严格模式最高等级：锁定期间把桌面/其他应用拉回习刻（只读前台包名） -->
+        <service
+            android:name=".service.strict.StrictGuardAccessibilityService"
+            android:exported="true"
+            android:label="@string/strict_guard_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_strict_config" />
+        </service>
+    </application>
+
+    <!-- <queries> 为 manifest 直接子元素（008 §3.1 代码块误置于 application 内，E-016 修正） -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- 024：Termux 执行器可见性（000 §9.0 已登记，不计权限） -->
+        <package android:name="com.termux" />
+        <!-- Health Connect（Android 13 及以下为独立 App） -->
+        <package android:name="com.google.android.apps.healthdata" />
+        <!-- 0.3.0：AI 讲题播放器读取系统 TTS 引擎（Android 11+ 包可见性） -->
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+</manifest>

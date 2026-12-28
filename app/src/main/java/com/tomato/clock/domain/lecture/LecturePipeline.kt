@@ -1,0 +1,1156 @@
+package com.tomato.clock.domain.lecture
+
+import com.tomato.clock.ai.AiClient
+import com.tomato.clock.ai.AiResult
+import com.tomato.clock.ai.AiTaskProfile
+import com.tomato.clock.ai.ChatContent
+import com.tomato.clock.ai.ChatMessage
+import com.tomato.clock.ai.ChatRequest
+import com.tomato.clock.ai.ChatRole
+import com.tomato.clock.ai.InputModality
+import com.tomato.clock.ai.describe
+import com.tomato.clock.ai.web.SearchOutcome
+import com.tomato.clock.ai.web.WebSearchClient
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlin.math.abs
+
+/**
+ * AI 讲题核心流水线：读题（文本/OCR）→ 题目重写规范化 → 联网检索 → 备课（分镜教案）。
+ *
+ * 设计约定：
+ *  - 阶段顺序固定为 READ → NORMALIZE → RETRIEVE → PREPARE；动画授课（TEACH）由播放器负责。
+ *  - 每个阶段：Stage(RUNNING) → 中间事件（Read/Normalized/Retrieved/Prepared）→ Stage(DONE, note)；
+ *    失败时发 Stage(FAILED, msg) 并返回 LectureResult.Failure(stage, msg)。
+ *  - 任何异常（AI / 检索 / OCR / 解析）都收成 Failure，不向调用方抛出。
+ *  - 只做文本 JSON 调用，不触碰 ChatTools 协议；联网检索是可选增强，失败不影响备课。
+ */
+class LecturePipeline(
+    private val aiClient: AiClient,
+    private val webSearchClient: WebSearchClient?,
+    private val ocrClient: OcrClient?,
+    /** 实时进度播报节拍：每 1.1 秒轮换一句「正在做什么」，让运行页一直有东西在动 */
+    private val progressIntervalMs: Long = 1_100L,
+    private val now: () -> Long = { System.currentTimeMillis() }
+) {
+
+    /** 单次 AI 调用硬超时：超时收成可读失败，避免无限等待看起来像卡死 */
+    private val normalizeTimeoutMs = 120_000L
+    private val prepareTimeoutMs = 240_000L
+    /** 0.4.17：联网检索总超时——搜索服务挂住时不能拖住整个讲题流程 */
+    private val retrievalTimeoutMs = 15_000L
+
+    /**
+     * 0.4.17：等待慢操作（AI / 检索 / OCR）期间按节拍发 [LectureEvent.Progress]。
+     * 只播报真实的等待状态（[pending] 动作 + 真实已等待秒数），不再轮播猜出来的假动作。
+     */
+    private suspend fun <T> withProgress(
+        stage: LectureStage,
+        pending: String,
+        detail: String = "",
+        onEvent: (LectureEvent) -> Unit,
+        block: suspend () -> T
+    ): T = coroutineScope {
+        val startedAt = now()
+        val ticker = launch {
+            while (isActive) {
+                delay(progressIntervalMs)
+                val waited = now() - startedAt
+                val text = listOf(detail, "已等待 ${waited / 1000} 秒").filter { it.isNotBlank() }.joinToString(" · ")
+                onEvent(LectureEvent.Progress(stage, pending, text, waited))
+            }
+        }
+        try {
+            block()
+        } finally {
+            ticker.cancel()
+        }
+    }
+
+    suspend fun run(input: LectureInput, onEvent: (LectureEvent) -> Unit = {}): LectureResult {
+        var stage = LectureStage.READ
+        val cp = input.checkpoint ?: LectureCheckpoint()
+        // 每次 run 使用独立的局部快照，不同讲题页并发时也不会互相串模型。
+        val inherited = input.inheritedModel ?: runCatching { aiClient.currentModelSelection() }.getOrNull()
+        val startedAt = now()
+        val modelLabel = inherited?.model?.takeIf { it.isNotBlank() } ?: "自动选择模型"
+        // 0.4.17：真实活动事件（带相对耗时），运行页按时间线逐条展示真实流程
+        fun activity(
+            stage: LectureStage,
+            text: String,
+            detail: String = "",
+            done: Boolean = false,
+            failed: Boolean = false
+        ) {
+            onEvent(LectureEvent.Activity(stage, text, detail, now() - startedAt, done, failed))
+        }
+        try {
+            // ---------- A. READ：文本 / 图片 OCR ----------
+            if (cp.readDone) {
+                activity(LectureStage.READ, "复用断点：读题已完成", cp.readNote, done = true)
+                onEvent(LectureEvent.Read(cp.raw, cp.ocrText))
+                onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, cp.readNote))
+            } else {
+                onEvent(LectureEvent.Stage(LectureStage.READ, LectureStageStatus.RUNNING))
+            }
+            val text = input.text.trim()
+            val image = input.imageBase64Jpeg?.trim()?.takeIf { it.isNotEmpty() }
+            var ocrText = ""
+            var raw = text
+            var readNote = if (text.isNotEmpty()) "已读取输入的题目文字" else ""
+
+            if (!cp.readDone && image != null) {
+                val ocr = ocrClient
+                val ocrConfigured = if (ocr == null) false else runCatching { ocr.isConfigured() }.getOrDefault(false)
+                // 0.4.16：读图引擎按「继承模型（若是多模态）→ 任意已配置多模态模型 → OCR 模型」依次尝试。
+                // 旧逻辑只认聊天里继承的模型，一旦聊天选的是纯文本模型，图片就永远读不出来。
+                val inheritedVision = inherited != null && runCatching {
+                    aiClient.supportsInput(InputModality.IMAGE, inherited)
+                }.getOrDefault(false)
+                val anyVision = runCatching { aiClient.supportsInput(InputModality.IMAGE) }.getOrDefault(false)
+                if (!inheritedVision && !anyVision && !ocrConfigured) {
+                    if (text.isEmpty()) {
+                        return fail(
+                            stage,
+                            "当前配置的模型不支持图片输入，也未配置 OCR 模型。请在设置里给一个可读图的模型点「图片探针」，或配置 OCR 模型，或直接输入题目文字。",
+                            onEvent
+                        )
+                    }
+                    raw = text
+                    readNote = "当前模型不支持图片输入，且 OCR 未配置；已用输入的题目文字"
+                    activity(LectureStage.READ, "未检测到可读图模型且 OCR 未配置", "已改用输入的题目文字", done = true)
+                } else {
+                    val imageKb = (image.length * 3L / 4L / 1024L).coerceAtLeast(1)
+                    activity(LectureStage.READ, "收到题目图片（约 ${imageKb} KB），开始读题", if (text.isNotEmpty()) "附带手输补充 ${text.length} 字" else "")
+                    var outcome: OcrResult? = null
+                    var engine = ""
+                    var lastError = ""
+                    // 读图候选：继承模型优先；null = 交给 AiClient 自动挑选声明支持图片的模型
+                    val visionAttempts = LinkedHashSet<com.tomato.clock.ai.AiModelSelection?>()
+                    if (inheritedVision) visionAttempts += inherited
+                    if (anyVision) visionAttempts += null
+                    for (selection in visionAttempts) {
+                        if (outcome != null) break
+                        val label = if (selection != null) "当前多模态模型" else "多模态模型（自动选择）"
+                        val modelName = selection?.model ?: "自动选择"
+                        activity(LectureStage.READ, "调用${label}读题", "模型：$modelName")
+                        val read = try {
+                            withProgress(
+                                LectureStage.READ,
+                                "正在用${label}识别题图",
+                                "模型：$modelName",
+                                onEvent
+                            ) { mainModelReadQuestion(image, text, selection, input.subjectHint) }
+                        } catch (t: Throwable) {
+                            OcrResult.Failure(t.message?.takeIf { it.isNotBlank() } ?: "多模态模型识别异常")
+                        }
+                        when (read) {
+                            is OcrResult.Success -> {
+                                val recognized = read.text.trim()
+                                if (recognized.isNotEmpty()) {
+                                    outcome = OcrResult.Success(recognized)
+                                    engine = label
+                                    activity(LectureStage.READ, "读题完成：识别 ${recognized.length} 字", "引擎：$label", done = true)
+                                } else {
+                                    lastError = listOfNotEmpty(lastError, "多模态模型未识别出文字")
+                                    activity(LectureStage.READ, "该模型未识别出文字", "引擎：$label", failed = true)
+                                }
+                            }
+                            is OcrResult.Failure -> {
+                                lastError = listOfNotEmpty(lastError, read.message)
+                                activity(LectureStage.READ, "该模型读图失败", read.message.take(160), failed = true)
+                            }
+                        }
+                    }
+                    if (outcome == null && ocrConfigured && ocr != null) {
+                        activity(LectureStage.READ, "回退 OCR 模型识别题图", "主模型读图不可用，改用已配置 OCR 模型")
+                        val ocrOutcome: OcrResult = try {
+                            val hint = listOf(text, input.subjectHint.trim().takeIf { it.isNotEmpty() }?.let { "学科：$it" }.orEmpty())
+                                .filter { it.isNotEmpty() }.joinToString("；")
+                            withProgress(
+                                LectureStage.READ,
+                                "正在用 OCR 模型识别题图",
+                                "OCR 回退",
+                                onEvent
+                            ) { ocr.recognize(image, hint = hint) }
+                        } catch (t: Throwable) {
+                            OcrResult.Failure(t.message?.takeIf { it.isNotBlank() } ?: "OCR 调用异常")
+                        }
+                        when (ocrOutcome) {
+                            is OcrResult.Success -> {
+                                val cleaned = cleanRecognizedText(ocrOutcome.text)
+                                outcome = OcrResult.Success(cleaned, ocrOutcome.model)
+                                engine = "OCR 模型（回退）"
+                                activity(LectureStage.READ, "OCR 识别完成：${cleaned.length} 字", "引擎：OCR 模型", done = true)
+                            }
+                            is OcrResult.Failure -> {
+                                lastError = listOfNotEmpty(lastError, ocrOutcome.message)
+                                activity(LectureStage.READ, "OCR 识别失败", ocrOutcome.message.take(160), failed = true)
+                            }
+                        }
+                    }
+                    when (val result = outcome) {
+                        is OcrResult.Success -> {
+                            ocrText = result.text.trim()
+                            raw = listOf(ocrText, text).filter { it.isNotEmpty() }.joinToString("\n\n")
+                            readNote = when {
+                                ocrText.isEmpty() && text.isNotEmpty() -> "图片未识别出文字，已用输入的题目文字"
+                                ocrText.isEmpty() -> "图片未识别出文字"
+                                text.isNotEmpty() -> "已用${engine}识别图片，并合并输入的题目文字"
+                                else -> "已用${engine}识别图片"
+                            }
+                        }
+                        else -> {
+                            if (text.isEmpty()) {
+                                activity(LectureStage.READ, "图片读题失败", lastError.take(160), failed = true)
+                                return fail(stage, lastError.trim().ifBlank { "图片识别失败，请重试或直接输入题目文字" }, onEvent)
+                            }
+                            ocrText = ""
+                            raw = text
+                            readNote = "图片识别失败，已用输入的题目文字" +
+                                if (lastError.isNotBlank()) "（" + lastError.trim() + "）" else ""
+                        }
+                    }
+                }
+            }
+
+            if (cp.readDone) {
+                raw = cp.raw
+                ocrText = cp.ocrText
+                readNote = cp.readNote
+            } else {
+                if (raw.isBlank()) {
+                    return fail(stage, "请先输入题目或选择题目图片", onEvent)
+                }
+                if (image == null && text.isNotEmpty()) {
+                    activity(LectureStage.READ, "读取输入题目文字", "${text.length} 字", done = true)
+                }
+                cp.raw = raw
+                cp.ocrText = ocrText
+                cp.readNote = readNote
+                cp.readDone = true
+                onEvent(LectureEvent.Read(raw, ocrText))
+                onEvent(LectureEvent.Stage(LectureStage.READ, LectureStageStatus.DONE, readNote))
+            }
+
+            // ---------- B. NORMALIZE：题目重写规范化 + 解题要点 ----------
+            stage = LectureStage.NORMALIZE
+            if (!cp.normalizeDone) onEvent(LectureEvent.Stage(stage, LectureStageStatus.RUNNING))
+            val problem: LectureProblem = if (cp.normalizeDone && cp.problem != null) {
+                activity(LectureStage.NORMALIZE, "复用断点：规范题已完成", cp.normalizeNote, done = true)
+                onEvent(LectureEvent.Normalized(cp.problem!!))
+                onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, cp.normalizeNote))
+                cp.problem!!
+            } else {
+                activity(LectureStage.NORMALIZE, "提交题目重写与独立求解", "模型：$modelLabel · 输出结构化题目与答案")
+                val normalizeRequest = ChatRequest(
+                    messages = listOf(
+                        ChatMessage(ChatRole.USER, ChatContent.Text(normalizePrompt(raw, input.subjectHint, input.conversationContext)))
+                    ),
+                    jsonMode = true,
+                    temperature = 0.2,
+                    maxTokens = 1400,
+                    profile = AiTaskProfile.REASONING
+                )
+                val normalizedObj = when (val r = withProgress(
+                    stage,
+                    "正在请 AI 重写题目并独立求解",
+                    "模型：$modelLabel",
+                    onEvent
+                ) { requestJson(normalizeRequest, "题目重写失败", normalizeTimeoutMs, inherited) }) {
+                    is JsonOutcome.Ok -> r.obj
+                    is JsonOutcome.Err -> {
+                        activity(LectureStage.NORMALIZE, "规范题失败", r.message.take(160), failed = true)
+                        return fail(stage, r.message, onEvent)
+                    }
+                }
+                val normalizedText = normalizedObj.str("normalizedText")
+                if (normalizedText.isBlank()) {
+                    activity(LectureStage.NORMALIZE, "规范题失败：AI 未返回规范题目", failed = true)
+                    return fail(stage, "题目重写失败：AI 未返回规范题目", onEvent)
+                }
+                val built = LectureProblem(
+                    title = normalizedObj.str("title").ifBlank { fallbackTitle(normalizedText) },
+                    subject = input.subjectHint.trim().ifBlank { normalizedObj.str("subject") },
+                    normalizedText = normalizedText,
+                    knowledgePoints = normalizedObj.strList("knowledgePoints"),
+                    answer = normalizedObj.str("answer"),
+                    keyMethod = normalizedObj.str("keyMethod"),
+                    difficulty = normalizeDifficulty(normalizedObj.str("difficulty"))
+                )
+                val note = "已规范题目「" + built.title + "」"
+                cp.problem = built
+                cp.normalizeNote = note
+                cp.normalizeDone = true
+                activity(
+                    LectureStage.NORMALIZE,
+                    "规范题完成：「${built.title}」",
+                    "难度 ${built.difficulty.ifBlank { "未标注" }} · 知识点 ${built.knowledgePoints.size} 个 · " +
+                        (if (built.answer.isNotBlank()) "答案已核对" else "未给出明确答案"),
+                    done = true
+                )
+                onEvent(LectureEvent.Normalized(built))
+                onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, note))
+                built
+            }
+
+            // ---------- C. RETRIEVE：联网检索（可选增强，失败不阻塞） ----------
+            stage = LectureStage.RETRIEVE
+            if (!cp.retrieveDone) onEvent(LectureEvent.Stage(stage, LectureStageStatus.RUNNING))
+            val query = retrieveQuery(problem)
+            var sources: List<LectureSource> = cp.sources
+            var retrievalNote: String = cp.retrievalNote
+            if (cp.retrieveDone) {
+                activity(LectureStage.RETRIEVE, "复用断点：知识检索已完成", retrievalNote, done = true)
+                onEvent(LectureEvent.Retrieved(sources, retrievalNote))
+                onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, retrievalNote))
+            } else {
+                val search = webSearchClient
+                if (search == null) {
+                    retrievalNote = "未联网：未配置联网检索服务"
+                    activity(LectureStage.RETRIEVE, "未配置联网检索，跳过", done = true)
+                } else {
+                    activity(LectureStage.RETRIEVE, "联网检索：${query.take(60)}", "最多取 4 条 · 失败不影响备课")
+                    retrievalNote = try {
+                        val outcome = withProgress(
+                            stage,
+                            "正在联网检索相关知识点",
+                            "关键词：${query.take(60)}",
+                            onEvent
+                        ) {
+                            withTimeoutOrNull(retrievalTimeoutMs) { search.search(query, 4) }
+                                ?: SearchOutcome.Failed("检索超时（${retrievalTimeoutMs / 1000} 秒）")
+                        }
+                        when (outcome) {
+                            is SearchOutcome.Ok -> {
+                                sources = outcome.hits.map { hit ->
+                                    LectureSource(
+                                        title = hit.title.trim(),
+                                        url = hit.url.trim(),
+                                        snippet = hit.snippet.trim(),
+                                        provider = outcome.provider
+                                    )
+                                }.filter { it.title.isNotBlank() || it.snippet.isNotBlank() || it.url.isNotBlank() }
+                                    .distinctBy { it.url.ifBlank { it.title } }
+                                    .take(4)
+                                "已联网检索 " + sources.size + " 条（" + outcome.provider + "）"
+                            }
+                            SearchOutcome.Disabled -> "未联网：未配置联网检索服务"
+                            is SearchOutcome.Failed -> "未联网：" + outcome.reason.trim().ifBlank { "检索失败" }
+                        }
+                    } catch (t: Throwable) {
+                        sources = emptyList()
+                        "未联网：" + (t.message?.takeIf { it.isNotBlank() } ?: "检索异常")
+                    }
+                    if (sources.isNotEmpty()) {
+                        activity(LectureStage.RETRIEVE, "检索完成：命中 ${sources.size} 条资料", retrievalNote, done = true)
+                    } else {
+                        activity(LectureStage.RETRIEVE, "检索未命中，跳过", retrievalNote)
+                    }
+                }
+                cp.sources = sources
+                cp.retrievalNote = retrievalNote
+                cp.retrieveDone = true
+                onEvent(LectureEvent.Retrieved(sources, retrievalNote))
+                onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, retrievalNote))
+            }
+
+            // ---------- D. PREPARE：分段写分镜，先播第一段、后台续写下一段 ----------
+            stage = LectureStage.PREPARE
+            onEvent(LectureEvent.Stage(stage, LectureStageStatus.RUNNING))
+
+            fun emitDraft(draft: LectureLesson, complete: Boolean) {
+                onEvent(LectureEvent.Prepared(draft.outline, draft.title))
+                val planned = maxOf(draft.outline.size, draft.steps.size)
+                if (complete) {
+                    activity(
+                        LectureStage.PREPARE,
+                        "教案完成：${draft.steps.size} 步，预计 ${draft.totalSeconds} 秒",
+                        "全部讲题步骤已生成",
+                        done = true
+                    )
+                    onEvent(LectureEvent.LessonDraft(draft, true, draft.steps.size, planned))
+                    onEvent(
+                        LectureEvent.Stage(
+                            stage,
+                            LectureStageStatus.DONE,
+                            "已生成 " + draft.steps.size + " 步教案，预计 " + draft.totalSeconds + " 秒"
+                        )
+                    )
+                } else {
+                    onEvent(LectureEvent.Stage(stage, LectureStageStatus.RUNNING, "第一段已就绪，准备边讲边续写"))
+                    onEvent(LectureEvent.LessonDraft(draft, false, draft.steps.size, maxOf(planned, 1)))
+                    onEvent(
+                        LectureEvent.Progress(
+                            stage,
+                            "已写完 " + draft.steps.size + "/" + maxOf(planned, 1) + " 步分镜",
+                            "现在可以开始听，后台正在写下一段分镜"
+                        )
+                    )
+                }
+            }
+
+            if (cp.prepareDone && cp.lesson != null) {
+                val complete = cp.lesson!!
+                emitDraft(complete, true)
+                return LectureResult.Success(complete)
+            }
+
+            var lesson: LectureLesson = cp.lesson ?: run {
+                // 第一段只要 3 步：先给整课大纲和共用基础图，再只写前几步，写完立刻可开讲。
+                val baseAsk = "\n\n【分段输出（优先于上方第 7、18 条）】这是第一段：只写前 3 步完整分镜，放在 steps 中；同时给整节课 5–8 步的完整 outline、title 与共用 scene。不要一次写完全部 steps，其余由后续请求按 outline 续写。outline 必须覆盖整节课，与最终 steps 一一对应。"
+                var planObj: JsonObject? = null
+                var firstSteps: List<LectureStep> = emptyList()
+                var firstError = ""
+                var attempt = 0
+                // 0.4.17：首段返回步骤不足时自动重试一次（明确的补全要求），减少偶发解析缺步直接失败
+                while (attempt < 2 && firstSteps.size < 3) {
+                    val ask = baseAsk + if (attempt > 0) {
+                        "\n\n【重试】上一次返回的有效 steps 不足 3 步或格式不合格。请严格只返回 JSON：outline 至少 3 条、steps 至少 3 步，每步的 title 与 narration 都不能为空，narration 为 60–140 字口语讲解。"
+                    } else ""
+                    val firstRequest = ChatRequest(
+                        messages = listOf(
+                            ChatMessage(ChatRole.USER, ChatContent.Text(preparePrompt(problem, sources, input.conversationContext) + ask))
+                        ),
+                        jsonMode = true,
+                        temperature = 0.35,
+                        maxTokens = 3200,
+                        profile = AiTaskProfile.REASONING
+                    )
+                    activity(
+                        LectureStage.PREPARE,
+                        if (attempt == 0) "提交备课请求：整课大纲 + 前 3 步分镜" else "重试备课请求（补全前 3 步与大纲）",
+                        "模型：$modelLabel" + if (attempt > 0) " · 第 2 次尝试" else ""
+                    )
+                    val obj = when (val r = withProgress(
+                        stage,
+                        "正在生成整课大纲与前 3 步分镜",
+                        "模型：$modelLabel" + if (attempt > 0) " · 重试第 2 次" else "",
+                        onEvent
+                    ) { requestJson(firstRequest, "备课失败", prepareTimeoutMs, inherited) }) {
+                        is JsonOutcome.Ok -> r.obj
+                        is JsonOutcome.Err -> {
+                            firstError = r.message
+                            activity(LectureStage.PREPARE, "备课请求失败", r.message.take(160), failed = true)
+                            null
+                        }
+                    }
+                    if (obj != null) {
+                        planObj = obj
+                        firstSteps = parseSteps(obj.array("steps"))
+                        if (firstSteps.size < 3) {
+                            activity(
+                                LectureStage.PREPARE,
+                                "首段有效步骤不足（${firstSteps.size} 步）",
+                                if (attempt == 0) "自动重试一次" else "重试后仍不足",
+                                failed = attempt > 0
+                            )
+                        }
+                    }
+                    attempt++
+                }
+                val plan = planObj
+                if (plan == null || firstSteps.size < 3) {
+                    val msg = if (plan == null && firstError.isNotBlank()) firstError else "备课失败：教案步骤不足"
+                    activity(LectureStage.PREPARE, "备课失败", msg.take(160), failed = true)
+                    return fail(stage, msg, onEvent)
+                }
+                var outline = parseOutline(plan.array("outline")).take(12)
+                if (outline.size < 3) outline = firstSteps.map { LectureOutlineItem(it.title, it.estimatedSeconds) }
+                if (outline.size < 3) {
+                    activity(LectureStage.PREPARE, "备课失败：大纲步骤不足", failed = true)
+                    return fail(stage, "备课失败：教案步骤不足", onEvent)
+                }
+                val partial = LectureLesson(
+                    title = plan.str("title").ifBlank { problem.title },
+                    subject = problem.subject,
+                    originalText = raw,
+                    problem = problem,
+                    sources = sources,
+                    outline = outline,
+                    steps = firstSteps.take(outline.size),
+                    retrievalNote = retrievalNote,
+                    createdAt = now(),
+                    demo = false,
+                    scene = LectureSceneJson.parseScene(plan["scene"] as? JsonObject)
+                )
+                cp.outline = outline
+                cp.remainingTitles = outline.drop(partial.steps.size).map { it.title }
+                cp.lesson = partial
+                activity(
+                    LectureStage.PREPARE,
+                    "首段完成：大纲 ${outline.size} 步，已写 ${partial.steps.size} 步",
+                    "可立即开讲，剩余 ${cp.remainingTitles.size} 步由后台续写",
+                    done = true
+                )
+                partial
+            }
+
+            if (cp.remainingTitles.isEmpty()) {
+                cp.prepareDone = true
+                emitDraft(lesson, true)
+                return LectureResult.Success(lesson)
+            }
+            emitDraft(lesson, false)
+
+            while (cp.remainingTitles.isNotEmpty()) {
+                val fromStep = lesson.steps.size + 1
+                val batch = cp.remainingTitles.take(3)
+                val toStep = fromStep + batch.size - 1
+                val continueRequest = ChatRequest(
+                    messages = listOf(
+                        ChatMessage(
+                            ChatRole.USER,
+                            ChatContent.Text(
+                                continuationPrompt(problem, lesson, input.conversationContext, batch)
+                            )
+                        )
+                    ),
+                    jsonMode = true,
+                    temperature = 0.35,
+                    maxTokens = 3200,
+                    profile = AiTaskProfile.REASONING
+                )
+                var accepted: List<LectureStep> = emptyList()
+                var continueError = ""
+                var continueAttempt = 0
+                // 0.4.17：续写偶发失败 / 空步骤时自动重试一次，不让已可播放的课停在半截
+                while (continueAttempt < 2 && accepted.isEmpty()) {
+                    activity(
+                        LectureStage.PREPARE,
+                        "续写第 $fromStep–$toStep 步分镜",
+                        "已写 ${lesson.steps.size}/${cp.outline.size} 步" + if (continueAttempt > 0) " · 第 2 次尝试" else ""
+                    )
+                    val obj = when (val r = withProgress(
+                        stage,
+                        "正在续写第 $fromStep–$toStep 步分镜",
+                        "已写 ${lesson.steps.size} 步，可边听边等",
+                        onEvent
+                    ) { requestJson(continueRequest, "续写分镜失败", prepareTimeoutMs, inherited) }) {
+                        is JsonOutcome.Ok -> r.obj
+                        is JsonOutcome.Err -> {
+                            continueError = r.message
+                            activity(LectureStage.PREPARE, "续写请求失败", r.message.take(160), failed = true)
+                            null
+                        }
+                    }
+                    if (obj != null) {
+                        accepted = parseSteps(obj.array("steps")).take(batch.size)
+                        if (accepted.isEmpty()) {
+                            activity(
+                                LectureStage.PREPARE,
+                                "续写未返回有效步骤",
+                                if (continueAttempt == 0) "自动重试一次" else "重试后仍为空",
+                                failed = continueAttempt > 0
+                            )
+                        }
+                    }
+                    continueAttempt++
+                }
+                if (accepted.isEmpty()) {
+                    val msg = if (continueError.isNotBlank()) {
+                        "已写完 ${lesson.steps.size} 步，可继续播放；续写中断：$continueError"
+                    } else {
+                        "已写完 ${lesson.steps.size} 步；下一段分镜没有返回有效步骤，可重试从断点继续"
+                    }
+                    activity(LectureStage.PREPARE, "续写未完成，可从断点继续", msg.take(160), failed = true)
+                    return fail(stage, msg, onEvent)
+                }
+                activity(
+                    LectureStage.PREPARE,
+                    "续写完成：第 $fromStep–${fromStep + accepted.size - 1} 步",
+                    "共 ${lesson.steps.size + accepted.size}/${cp.outline.size} 步",
+                    done = true
+                )
+                lesson = lesson.copy(steps = lesson.steps + accepted)
+                cp.lesson = lesson
+                cp.remainingTitles = cp.remainingTitles.drop(accepted.size)
+                if (cp.remainingTitles.isNotEmpty()) {
+                    emitDraft(lesson, false)
+                }
+            }
+            cp.prepareDone = true
+            emitDraft(lesson, true)
+            return LectureResult.Success(lesson)
+        } catch (t: Throwable) {
+            // 兜底：任何未预料的异常都收成 Failure，不向调用方抛出
+            val msg = "流程异常：" + (t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
+            return try {
+                onEvent(LectureEvent.Stage(stage, LectureStageStatus.FAILED, msg))
+                LectureResult.Failure(stage, msg)
+            } catch (_: Throwable) {
+                LectureResult.Failure(stage, msg)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // AI JSON 调用：先 completeJsonObject；失败则回退 complete + 自行抽取
+    // ------------------------------------------------------------------
+
+    private sealed interface JsonOutcome {
+        data class Ok(val obj: JsonObject) : JsonOutcome
+        data class Err(val message: String) : JsonOutcome
+    }
+
+    /** timeoutMs <= 0 时按不限时执行，便于既有调用与测试保持原语义 */
+    private suspend fun <T> withDeadline(timeoutMs: Long, block: suspend () -> T): T =
+        if (timeoutMs > 0L) withTimeout(timeoutMs) { block() } else block()
+
+    /**
+     * @param timeoutMs 单次调用硬超时（0 = 不限）。超时收成可读失败，避免无限等待。
+     */
+    /** 0.4.8：直接用当前多模态主模型读题图（声明支持 Image 输入时优先走这里）。 */
+    private suspend fun mainModelReadQuestion(
+        imageBase64Jpeg: String,
+        hint: String,
+        model: com.tomato.clock.ai.AiModelSelection?,
+        subjectHint: String = ""
+    ): OcrResult {
+        val prompt = buildString {
+            append("你是严谨的学科题目 OCR 助手。请完整、准确地识别图片中的题目文字，保留公式（可用纯文本）与选项、题号、单位；不要解答、不要编造。只输出识别到的题目文本。")
+            if (subjectHint.isNotBlank()) append("\n学科：").append(subjectHint.take(40))
+            if (hint.isNotBlank()) append("\n用户手输补充：").append(hint.take(1000))
+        }
+        val r = aiClient.complete(
+            ChatRequest(
+                messages = listOf(ChatMessage(ChatRole.USER, ChatContent.WithImage(prompt, imageBase64Jpeg))),
+                temperature = 0.0,
+                maxTokens = 1600,
+                profile = AiTaskProfile.FAST,
+                modelSelection = model
+            )
+        )
+        return when (r) {
+            is AiResult.Success -> {
+                val text = cleanRecognizedText(r.data.content)
+                if (text.isEmpty()) OcrResult.Failure("多模态模型未识别出文字") else OcrResult.Success(text)
+            }
+            is AiResult.Failure -> OcrResult.Failure(r.describe())
+        }
+    }
+
+    /** 0.4.17：读题结果清洗——去代码围栏、去引号、去「识别结果：」这类多余前缀。 */
+    private fun cleanRecognizedText(raw: String): String {
+        var t = stripOcrCodeFence(raw).trim()
+        t = t.removeSurrounding("\"").removeSurrounding("“", "”").trim()
+        val prefixes = listOf("识别结果：", "识别结果:", "题目如下：", "题目如下:", "题目：", "题目:")
+        prefixes.firstOrNull { t.startsWith(it) }?.let { t = t.removePrefix(it).trim() }
+        return t
+    }
+
+    /** 0.4.17：难度枚举归一（各家模型写法不一，统一到 基础 / 中等 / 较难 三档）。 */
+    private fun normalizeDifficulty(raw: String): String {
+        val s = raw.trim().lowercase()
+        return when {
+            s.isEmpty() -> ""
+            s.contains("难") || s.contains("hard") || s.contains("高") -> "较难"
+            s.contains("中") || s.contains("medium") -> "中等"
+            s.contains("基") || s.contains("易") || s.contains("easy") || s.contains("低") -> "基础"
+            else -> raw.trim().take(6)
+        }
+    }
+
+    private fun listOfNotEmpty(a: String, b: String): String =
+        listOf(a.trim(), b.trim()).filter { it.isNotEmpty() }.distinct().joinToString("；")
+
+    private suspend fun requestJson(
+        request: ChatRequest,
+        prefix: String,
+        timeoutMs: Long = 0L,
+        model: com.tomato.clock.ai.AiModelSelection? = null
+    ): JsonOutcome {
+        val timeoutMessage = prefix + "：AI 响应超时（" + (timeoutMs / 1000) + " 秒），请重试或换一个更快的模型"
+        // 讲题固定继承原对话模型：每个阶段都带同一个局部快照，和之后全局模型选择无关。
+        val bound = if (model != null) request.copy(modelSelection = model) else request
+        val first = try {
+            withDeadline(timeoutMs) { aiClient.completeJsonObject(bound) }
+        } catch (_: TimeoutCancellationException) {
+            return JsonOutcome.Err(timeoutMessage)
+        } catch (t: Throwable) {
+            AiResult.Failure.Network(t)
+        }
+        if (first is AiResult.Success) return JsonOutcome.Ok(first.data)
+        if (first is AiResult.Failure.Parse) {
+            // 个别网关返回带围栏/前后说明的 JSON，先尝试直接从原始内容抽取
+            extractJsonObject(first.raw)?.let { return JsonOutcome.Ok(it) }
+        }
+        // 部分中转/推理模型不支持 json_object，或只回自然语言；回退纯文本 complete 再抽取 JSON
+        val retry = try {
+            withDeadline(timeoutMs) { aiClient.complete(bound.copy(jsonMode = false)) }
+        } catch (_: TimeoutCancellationException) {
+            return JsonOutcome.Err(timeoutMessage)
+        } catch (t: Throwable) {
+            AiResult.Failure.Network(t)
+        }
+        return when (retry) {
+            is AiResult.Success -> {
+                val content = retry.data.content
+                val obj = extractJsonObject(content)
+                if (obj != null) {
+                    JsonOutcome.Ok(obj)
+                } else {
+                    JsonOutcome.Err(
+                        prefix + "：" + if (content.isBlank()) "AI 返回内容为空" else "AI 返回内容不是合法 JSON"
+                    )
+                }
+            }
+            is AiResult.Failure -> JsonOutcome.Err(prefix + "：" + retry.describe())
+        }
+    }
+
+    private fun fail(
+        stage: LectureStage,
+        message: String,
+        onEvent: (LectureEvent) -> Unit
+    ): LectureResult.Failure {
+        onEvent(LectureEvent.Stage(stage, LectureStageStatus.FAILED, message))
+        return LectureResult.Failure(stage, message)
+    }
+
+    // ------------------------------------------------------------------
+    // 提示词
+    // ------------------------------------------------------------------
+
+    private fun normalizePrompt(raw: String, subjectHint: String, conversationContext: String = ""): String {
+        val hint = subjectHint.trim().ifBlank { "（未提供，请根据题目内容判断学科）" }
+        return buildString {
+            appendLine("你是一位严谨的中小学学科老师兼命题人。请先把学生输入的题目整理成一道规范、无歧义的考试题，并独立解出答案与关键方法。")
+            appendLine()
+            if (conversationContext.isNotBlank()) {
+                appendLine("【同一 AI 对话的上文（仅帮助理解指代与背景；题目以【学生题目】为准）】")
+                appendLine(conversationContext.take(6000))
+                appendLine()
+            }
+            appendLine("【学生题目】")
+            appendLine(raw)
+            appendLine()
+            appendLine("【学科提示】")
+            appendLine(hint)
+            appendLine()
+            appendLine("【题目重写要求】")
+            appendLine("1. 把题目重写为条件完整、表述规范、可直接作答的考试题：调整语序、统一数学记号、明确所求。")
+            appendLine("2. 可以补全原题隐含的合理条件（如函数的定义域、变量的取值范围、几何题的共线约定），但不得改变题意，不得增加或删除实质条件。")
+            appendLine("3. 不得在题干中泄露答案、提示或解题步骤；题干是给学生看的，不是解答。")
+            appendLine("4. 若原题本身缺少关键条件、无法唯一确定答案，不要编造条件；保留原条件，并在 answer 中说明「条件不足，无法确定」。")
+            appendLine("5. 自己完整解一遍题，给出最终答案 answer（简短、可直接核对）和关键方法 keyMethod（一句话）；提炼 2–4 个知识点。")
+            appendLine("6. 拟一个简洁标题（不超过 18 个字），判断难度（基础 / 中等 / 较难）与学科。")
+            appendLine()
+            appendLine("【输出格式】只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要任何解释文字：")
+            appendLine("""{"title":"简洁标题","subject":"高中数学","normalizedText":"完整规范的题干（纯文本，不含答案）","knowledgePoints":["知识点1","知识点2"],"answer":"最终答案","keyMethod":"关键方法","difficulty":"中等"}""")
+        }
+    }
+
+    private fun preparePrompt(problem: LectureProblem, sources: List<LectureSource>, conversationContext: String = ""): String {
+        val kp = problem.knowledgePoints.joinToString("、").ifBlank { "（未提供）" }
+        val sourceBlock = buildSourceBlock(sources)
+        return buildString {
+            appendLine("你是一位善于启发的理科名师，正在为学生录制一节「AI 讲题」动画微课。请像欧拉讲题、豆包爱学一样，把学生真正讲懂，而不是把答案一甩了之。")
+            appendLine()
+            appendLine("【题目信息】")
+            appendLine("标题：" + problem.title.ifBlank { "（未命名）" })
+            appendLine("学科：" + problem.subject.ifBlank { "（未提供）" })
+            appendLine("难度：" + problem.difficulty.ifBlank { "（未提供）" })
+            appendLine("规范题干：" + problem.normalizedText)
+            appendLine("知识点：" + kp)
+            appendLine("参考答案：" + problem.answer.ifBlank { "（未提供，请独立求解并与推导保持一致）" })
+            appendLine("关键方法：" + problem.keyMethod.ifBlank { "（未提供，请自行提炼）" })
+            appendLine()
+            if (conversationContext.isNotBlank()) {
+                appendLine("【同一 AI 对话的上文（学生在此前聊过的内容与当前空间资料；与本次讲题共享，勿提出已知信息）】")
+                appendLine(conversationContext.take(6000))
+                appendLine()
+            }
+            appendLine("【联网检索资料（供备课参考）】")
+            appendLine(sourceBlock)
+            appendLine()
+            appendLine("【教学要求（务必逐条落实）】")
+            appendLine("1. 先读题、标条件：带着学生圈出已知、所求与隐含条件（如定义域、闭区间），说明这些条件为什么重要。")
+            appendLine("2. 启发式拆解：先问「这道题在考什么」「看到什么特征就想到什么」，用设问、类比、反例引发思考，让每一步都讲清「为什么」。")
+            appendLine("3. 搭知识桥梁：把当前题与已学概念、公式、方法连接起来（如配方法、对称轴、单调性），说清楚适用条件。")
+            appendLine("4. 分步推理：不要跳步，关键计算与变形要完整，每一步交代依据，并回扣上一步，形成推理链。")
+            appendLine("5. 点出易错点：明确提醒最常见的错误（如漏看定义域、混淆顶点与端点、忘记比较端点），并说明如何规避。")
+            appendLine("6. 最后收束：回到题目本身给出清晰结论，并提炼可迁移的方法或套路。")
+            appendLine("7. 共 5–8 个教学步骤，顺序为：读题 → 拆解/搭桥 → 分步推理（可多步）→ 易错点 → 总结。")
+            appendLine("8. narration 是朗读稿：用自然口语的中文，像老师面对面对学生说话。不能出现 LaTeX、星号、井号、竖线等 Markdown/公式符号，不要念生硬的符号串；公式用中文读法，例如「x 的平方减四 x 加三」「二分之一」。每步 60–140 字，适合直接 TTS 朗读。")
+            appendLine("""9. board 是给屏幕「看」的板书：Markdown 文本，可含行内公式 ${'$'}...${'$'} 与块级公式 ${'$'}${'$'}...${'$'}${'$'}（LaTeX），也可用 \\(...\\) 行内公式。公式要与 narration 对应，常用 \frac、\sqrt、^、_、\le、\ge、\in、\times 等简单命令，不要用 \begin{aligned} 等复杂环境。不要整段重复朗读稿。""")
+            appendLine("10. formula 是本步核心公式的纯 LaTeX（不要带 ${'$'} 定界符），没有则留空字符串。")
+            appendLine("11. 顶层 scene 是整节课共用的基础图，只放题目本来就有的对象；没有几何图形就省略 scene。")
+            appendLine("""   - 平面：{"dim":2,"points":[{"id":"A","x":0,"y":0,"label":"A"},{"id":"B","x":4,"y":0,"label":"B"}],"lines":[{"id":"AB","from":"A","to":"B"}]}""")
+            appendLine("""   - 立体：{"dim":3,"points":[{"id":"A","x":0,"y":0,"z":0,"label":"A"},{"id":"A1","x":0,"y":0,"z":4,"label":"A₁"}],"lines":[{"id":"AA1","from":"A","to":"A1","style":"dashed"}],"polygons":[{"id":"f1","points":["A","B","C"]}]}""")
+            appendLine("""   - 立体图必须给真实三维坐标（z 是高度），被遮挡的棱加 "style":"dashed"，平面用 polygons 声明。""")
+            appendLine("12. 每个 step 可给 cues：一句话一动作，这是「讲到哪画到哪」的关键。格式：")
+            appendLine("""   {"say":"我们过点 A 作 BC 的平行线","ops":[{"op":"parallel","id":"l1","through":"A","of":["B","C"]}],"focus":["l1"]}""")
+            appendLine("   - say 是这一句要念的话，10–30 字，必须是能直接朗读的口语，不能出现符号、公式或 LaTeX。")
+            appendLine("   - ops 里禁止写坐标（只有 point 补点可以写），只写构造意图；引用的 id 必须是 scene 已有的或前面 op 刚生成的。")
+            appendLine("   - 可用 op：point / segment / line / ray / polygon / circle / midpoint / parallel / perpendicular / intersect / foot / angle / label。")
+            appendLine("""   - 常用写法：中点 {"op":"midpoint","id":"M","of":["A","B"]}；过点作平行 {"op":"parallel","id":"l1","through":"A","of":["B","C"]}；""")
+            appendLine("""     作垂线 {"op":"perpendicular","id":"h","through":"A","of":["B","C"]}；求交点 {"op":"intersect","id":"F","line":"l1","of":["D","E"]}；垂足 {"op":"foot","id":"H","from":"A","line":"BC"}；""")
+            appendLine("""     连线 {"op":"segment","id":"AF","from":"A","to":"F","style":"dashed"}；填充面 {"op":"polygon","id":"f2","ids":["A","B","C"]}；角标记 {"op":"angle","id":"a1","vertex":"B","of":["A","C"],"label":"90°"}。""")
+            appendLine("   - focus 写这一句要重点强调的对象 id（点、线、面、角），这一句念到就亮起来；没有就留空数组。")
+            appendLine("   - 一步给 3–6 句 cues，各句 say 连起来要覆盖该步 narration 的完整内容，顺序一致。")
+            appendLine("13. 立体几何题必须用 dim=3 的 scene；讲截面或某个平面时用 polygon op 生成面并 focus 它，不要退回 visual 的 geometry。")
+            appendLine("""14. 函数题含参数（a、b、c、k、m 等）时，在该步给 params：[{"name":"a","value":1,"min":-5,"max":5,"step":0.5}]，expression 直接用参数名写（如 a*x^2+b*x+c），前端会生成滑块实时重画，禁止把系数写死。""")
+            appendLine("15. visual 用于几何以外的板书式画布，只能选 none / graph / number_line / geometry / bars 之一，并严格按下列字段输出（未用到的字段可省略）：")
+            appendLine("""   - graph：{"type":"graph","expression":"x^2-4x+3","xMin":-1,"xMax":4,"yMin":-2,"yMax":5,"markers":[{"x":2,"label":"顶点 (2,-1)"}],"caption":"..."}""")
+            appendLine("     expression 必须是只含 x、参数名、数字、+ - * / ^、括号和 sqrt/sin/cos/tan/log/ln/exp/abs 等函数的安全表达式（不要写 f(x)=，不要 LaTeX 反斜杠），并保证 xMin < xMax。")
+            appendLine("""   - number_line：{"type":"number_line","xMin":-1,"xMax":4,"markers":[{"x":2,"label":"对称轴"}],"ranges":[{"from":0,"to":2,"label":"递减"}],"caption":"..."}""")
+            appendLine("""   - geometry：{"type":"geometry","points":[{"id":"A","x":0,"y":0,"label":"A"},{"id":"B","x":3,"y":0,"label":"B"}],"segments":[{"from":"A","to":"B"}],"caption":"..."}；segments 的 from/to 必须引用 points 里出现的 id。""")
+            appendLine("""   - bars：{"type":"bars","bars":[{"label":"甲","value":3,"max":5}],"caption":"..."}""")
+            appendLine("""   - none：{"type":"none"}，只展示板书。""")
+            appendLine("   至少 2 个步骤能可视化（scene 作图或 visual 非 none），并且要和该步推理内容对应：几何优先 scene+cues，函数/方程优先 graph，不等式/区间 number_line，统计/比例 bars；markers 的 x 尽量落在 xMin..xMax 内。")
+            appendLine("16. estimatedSeconds 按朗读时长估计（约每秒 4–5 字），取 12–35 的整数。")
+            appendLine("17. keyPoint：一句话点出本步核心，不超过 24 字。")
+            appendLine("18. outline：与 steps 一一对应，每项为 {\"title\":\"与对应步骤相同的标题\",\"seconds\":该步的 estimatedSeconds}。")
+            appendLine("19. 所有数学内容必须正确：计算要复算，结论要与参考答案一致；若发现参考答案有误，按正确推导讲解。")
+            appendLine()
+            appendLine("【输出格式】只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要解释文字，不要调用任何工具：")
+            appendLine("""{"title":"微课标题","scene":{"dim":2,"points":[],"lines":[]},"outline":[{"title":"步骤标题","seconds":20}],"steps":[{"title":"...","narration":"...","board":"...","formula":"...","estimatedSeconds":20,"keyPoint":"...","cues":[{"say":"...","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}]}""")
+        }
+    }
+
+    /**
+     * 0.4.9 续写分镜：首段已在播放，这一次只写接下来的 1–3 步，不重写整份教案。
+     * 提供已写步骤摘要与基础 scene，保证后续 cues 引用既有对象、推理衔接不断。
+     */
+    private fun continuationPrompt(
+        problem: LectureProblem,
+        lesson: LectureLesson,
+        conversationContext: String,
+        batch: List<String>
+    ): String {
+        val from = lesson.steps.size + 1
+        val to = lesson.steps.size + batch.size
+        return buildString {
+            appendLine("你是善于启发的理科名师，继续写同一节 AI 讲题动画微课的分镜。前 " + lesson.steps.size + " 步已经写好并且正在播放，这一次只续写第 " + from + " 到第 " + to + " 步。")
+            appendLine("【学科】" + problem.subject.ifBlank { "（未提供）" } + "；【题目】" + problem.title)
+            appendLine("【规范题干】" + problem.normalizedText.take(1800))
+            appendLine("【参考答案】" + problem.answer.take(600))
+            appendLine("【关键方法】" + problem.keyMethod.take(300))
+            if (conversationContext.isNotBlank()) {
+                appendLine("【同一对话上文（仅辅助衔接，不要重复已说过的内容）】")
+                appendLine(conversationContext.take(2000))
+            }
+            appendLine("【整课大纲】")
+            lesson.outline.forEachIndexed { i, item -> appendLine((i + 1).toString() + ". " + item.title + "（约 " + item.seconds + " 秒）") }
+            appendLine("【只读：已写步骤摘要，禁止重复或改写】")
+            lesson.steps.forEachIndexed { i, step ->
+                appendLine((i + 1).toString() + ". " + step.title + "：" + step.narration.replace(Regex("\\s+"), " ").take(160))
+            }
+            appendLine("【基础 scene（全课共用，不要在本次重定义）】")
+            appendLine(Json.encodeToString(LectureScene.serializer(), lesson.scene).take(5000))
+            appendLine("【本次只写这 " + batch.size + " 步，顺序与标题必须一致】")
+            batch.forEachIndexed { i, title -> appendLine((from + i).toString() + ". " + title) }
+            appendLine("【续写要求】")
+            appendLine("1. 承接上一步，只讲本次列出的新内容；不要重讲、不要提前讲后面的步骤。")
+            appendLine("2. 每步都要有 title、narration、board、formula、estimatedSeconds、keyPoint、visual；每步 cues 3–6 句，或给足以自动切句的完整 narration。")
+            appendLine("3. narration 用自然口语中文，不出现 Markdown/LaTeX；公式用中文读法。board 可用 Markdown 和 $ 行内公式。")
+            appendLine("4. cues 的 ops 只能引用原 scene 已有的 id 或前文已经构造出的 id，不能重定义坐标；focus 用同一对象 id。沿用上一段教学语气。")
+            appendLine("5. 最后一步必须是收束/总结；若本次包含大纲最后一步，要明确回到题目给出结论并提炼方法。")
+            appendLine("6. 只返回一个合法 JSON 对象，不要围栏、不要解释、不要调用工具。格式：")
+            appendLine("""{"steps":[{"title":"","narration":"","board":"","formula":"","estimatedSeconds":20,"keyPoint":"","cues":[{"say":"","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}]}""")
+        }
+    }
+
+    private fun buildSourceBlock(sources: List<LectureSource>): String {
+        if (sources.isEmpty()) {
+            return "（本次未联网检索到可参考资料，请基于通用教材知识备课，不要虚构引用或来源。）"
+        }
+        return sources.take(4).mapIndexed { index, s ->
+            val title = s.title.replace(Regex("\\s+"), " ").trim().ifBlank { "未命名资料" }
+            val snippet = s.snippet.replace(Regex("\\s+"), " ").trim().take(300).ifBlank { "（无摘要）" }
+            buildString {
+                append(index + 1).append(". ").append(title)
+                if (s.url.isNotBlank()) append("（").append(s.url.trim()).append("）")
+                append("\n   摘要：").append(snippet)
+            }
+        }.joinToString("\n")
+    }
+
+    private fun retrieveQuery(problem: LectureProblem): String {
+        return (listOf(problem.subject, problem.title) + problem.knowledgePoints.take(3))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(" ")
+    }
+
+    private fun fallbackTitle(normalizedText: String): String {
+        return normalizedText.replace(Regex("\\s+"), " ").trim().take(18)
+    }
+
+    // ------------------------------------------------------------------
+    // 教案 JSON → LectureLesson 解析（全程容错：单个 visual 异常不丢整课）
+    // ------------------------------------------------------------------
+
+    private fun parseSteps(rawSteps: List<JsonObject>): List<LectureStep> {
+        val out = ArrayList<LectureStep>()
+        for (item in rawSteps) {
+            val step = runCatching { parseStep(item) }.getOrNull() ?: continue
+            out += step
+        }
+        return out
+    }
+
+    private fun parseStep(item: JsonObject): LectureStep? {
+        val title = item.str("title").trim()
+        val narration = item.str("narration").trim()
+        if (title.isEmpty() || narration.isEmpty()) return null
+        val seconds = (item.intValue("estimatedSeconds") ?: estimateSeconds(narration)).coerceIn(12, 90)
+        val visual = try {
+            parseVisual(item["visual"] as? JsonObject)
+        } catch (_: Throwable) {
+            LectureVisual()
+        }
+        return LectureStep(
+            title = title.take(60),
+            narration = narration,
+            board = item.str("board").trim(),
+            formula = item.str("formula").trim(),
+            visual = visual,
+            estimatedSeconds = seconds,
+            keyPoint = item.str("keyPoint").trim().take(80),
+            cues = LectureSceneJson.parseCues(item.array("cues")),
+            params = LectureSceneJson.parseParams(item.array("params"))
+        )
+    }
+
+    private fun estimateSeconds(narration: String): Int {
+        val chars = narration.replace(Regex("\\s+"), "").length
+        return (chars / 5).coerceIn(12, 90)
+    }
+
+    private fun parseOutline(arr: List<JsonObject>): List<LectureOutlineItem> =
+        arr.mapNotNull { item ->
+            val title = item.str("title").trim()
+            if (title.isEmpty()) return@mapNotNull null
+            val seconds = (item.intValue("seconds") ?: item.intValue("estimatedSeconds") ?: 20).coerceIn(4, 120)
+            LectureOutlineItem(title.take(60), seconds)
+        }.take(12)
+
+    private fun parseVisual(raw: JsonObject?): LectureVisual {
+        if (raw == null) return LectureVisual()
+        val type = when (raw.str("type").trim().lowercase()) {
+            "graph" -> "graph"
+            "number_line" -> "number_line"
+            "geometry" -> "geometry"
+            "bars" -> "bars"
+            else -> "none"
+        }
+        if (type == "none") return LectureVisual(type = "none")
+        return try {
+            when (type) {
+                "graph" -> parseGraphVisual(raw)
+                "number_line" -> parseNumberLineVisual(raw)
+                "geometry" -> parseGeometryVisual(raw)
+                "bars" -> parseBarsVisual(raw)
+                else -> LectureVisual()
+            }
+        } catch (_: Throwable) {
+            LectureVisual(type = "none", caption = raw.str("caption").trim().take(120))
+        }
+    }
+
+    private fun parseGraphVisual(raw: JsonObject): LectureVisual {
+        val expression = raw.str("expression").trim()
+        val caption = raw.str("caption").trim().take(120)
+        val dMin = raw.doubleValue("xMin") ?: -5.0
+        val dMax = raw.doubleValue("xMax") ?: 5.0
+        if (expression.isEmpty() || expression.length > 300 || dMin >= dMax) {
+            return LectureVisual(type = "none", caption = caption)
+        }
+        val xMin = dMin.coerceIn(-1000.0, 1000.0)
+        val xMax = dMax.coerceIn(-1000.0, 1000.0)
+        if (xMin >= xMax) return LectureVisual(type = "none", caption = caption)
+        if (!isPlottable(expression, xMin, xMax)) return LectureVisual(type = "none", caption = caption)
+        var yMin = raw.doubleValue("yMin")?.coerceIn(-1000.0, 1000.0)
+        var yMax = raw.doubleValue("yMax")?.coerceIn(-1000.0, 1000.0)
+        if (yMin != null && yMax != null && yMin >= yMax) {
+            yMin = null
+            yMax = null
+        }
+        return LectureVisual(
+            type = "graph",
+            expression = expression,
+            xMin = xMin,
+            xMax = xMax,
+            yMin = yMin,
+            yMax = yMax,
+            markers = sanitizeMarkers(raw.array("markers")),
+            caption = caption
+        )
+    }
+
+    /** 至少有一个采样点能被安全求值器算出来，才把 expression 交给渲染器。 */
+    private fun isPlottable(expression: String, xMin: Double, xMax: Double): Boolean {
+        if (MathExpression.evaluate(expression, xMin) != null) return true
+        if (MathExpression.evaluate(expression, xMax) != null) return true
+        val span = xMax - xMin
+        for (i in 1..8) {
+            val x = xMin + span * i / 9.0
+            if (MathExpression.evaluate(expression, x) != null) return true
+        }
+        return false
+    }
+
+    private fun parseNumberLineVisual(raw: JsonObject): LectureVisual {
+        val dMin = raw.doubleValue("xMin") ?: -5.0
+        val dMax = raw.doubleValue("xMax") ?: 5.0
+        if (dMin >= dMax) return LectureVisual()
+        val xMin = dMin.coerceIn(-1000.0, 1000.0)
+        val xMax = dMax.coerceIn(-1000.0, 1000.0)
+        if (xMin >= xMax) return LectureVisual()
+        val markers = sanitizeMarkers(raw.array("markers"))
+        val ranges = raw.array("ranges").mapNotNull { r ->
+            val from = r.doubleValue("from") ?: return@mapNotNull null
+            val to = r.doubleValue("to") ?: return@mapNotNull null
+            if (from == to) return@mapNotNull null
+            val lo = minOf(from, to).coerceIn(-1000.0, 1000.0)
+            val hi = maxOf(from, to).coerceIn(-1000.0, 1000.0)
+            if (lo >= hi) null else LectureRange(lo, hi, r.str("label").trim().take(40))
+        }.take(12)
+        if (markers.isEmpty() && ranges.isEmpty()) return LectureVisual()
+        return LectureVisual(
+            type = "number_line",
+            xMin = xMin,
+            xMax = xMax,
+            markers = markers,
+            ranges = ranges,
+            caption = raw.str("caption").trim().take(120)
+        )
+    }
+
+    private fun parseGeometryVisual(raw: JsonObject): LectureVisual {
+        val points = raw.array("points").mapIndexedNotNull { index, p ->
+            val x = p.doubleValue("x") ?: return@mapIndexedNotNull null
+            val y = p.doubleValue("y") ?: return@mapIndexedNotNull null
+            val id = p.str("id").trim().ifBlank { "P" + (index + 1) }
+            LecturePoint(
+                id = id.take(16),
+                x = x.coerceIn(-1000.0, 1000.0),
+                y = y.coerceIn(-1000.0, 1000.0),
+                label = p.str("label").trim().take(40).ifBlank { id }
+            )
+        }.take(24)
+        if (points.isEmpty()) return LectureVisual(type = "none", caption = raw.str("caption").trim().take(120))
+        val ids = points.map { it.id }.toSet()
+        val segments = raw.array("segments").mapNotNull { s ->
+            val from = s.str("from").trim()
+            val to = s.str("to").trim()
+            if (from.isNotEmpty() && to.isNotEmpty() && from != to && from in ids && to in ids) {
+                LectureSegment(from, to)
+            } else {
+                null
+            }
+        }.take(32)
+        return LectureVisual(
+            type = "geometry",
+            points = points,
+            segments = segments,
+            caption = raw.str("caption").trim().take(120)
+        )
+    }
+
+    private fun parseBarsVisual(raw: JsonObject): LectureVisual {
+        val bars = raw.array("bars").mapNotNull { b ->
+            val rawValue = b.doubleValue("value") ?: return@mapNotNull null
+            val value = rawValue.coerceIn(-1000.0, 1000.0)
+            val rawMax = b.doubleValue("max")
+            val max = when {
+                rawMax == null -> maxOf(abs(value), 1.0)
+                rawMax <= 0.0 -> return@mapNotNull null
+                else -> rawMax.coerceIn(1e-6, 1000.0)
+            }
+            LectureBar(label = b.str("label").trim().take(40), value = value, max = max)
+        }.take(12)
+        if (bars.isEmpty()) return LectureVisual(type = "none", caption = raw.str("caption").trim().take(120))
+        return LectureVisual(type = "bars", bars = bars, caption = raw.str("caption").trim().take(120))
+    }
+
+    private fun sanitizeMarkers(arr: List<JsonObject>): List<LectureMarker> =
+        arr.mapNotNull { m ->
+            val x = m.doubleValue("x") ?: return@mapNotNull null
+            LectureMarker(
+                x = x.coerceIn(-1000.0, 1000.0),
+                label = m.str("label").trim().take(40),
+                y = m.doubleValue("y")?.coerceIn(-1000.0, 1000.0)
+            )
+        }.take(12)
+
+    // ------------------------------------------------------------------
+    // JSON 容错抽取 + JsonObject 读取小工具
+    // ------------------------------------------------------------------
+
+    /** 剥代码围栏 / 前后说明文字，取首个 { 到末个 }；再退一步兼容数组与裸值。 */
+    private fun extractJsonObject(raw: String): JsonObject? {
+        val s = raw.trim().removePrefix("\uFEFF").trim()
+        if (s.isEmpty()) return null
+        val candidates = ArrayList<String>()
+        candidates += s
+        if (s.contains("```")) {
+            val afterFence = s.substringAfter("```")
+            val fenced = afterFence.substringBefore("```").trim()
+            val noLang = fenced.substringAfter('\n', fenced).trim()
+            candidates += fenced
+            candidates += noLang
+        }
+        val first = s.indexOf('{')
+        val last = s.lastIndexOf('}')
+        if (first >= 0 && last > first) candidates += s.substring(first, last + 1)
+        val aFirst = s.indexOf('[')
+        val aLast = s.lastIndexOf(']')
+        if (aFirst >= 0 && aLast > aFirst) candidates += s.substring(aFirst, aLast + 1)
+        for (candidate in candidates) {
+            try {
+                when (val el = Json.parseToJsonElement(candidate.trim())) {
+                    is JsonObject -> return el
+                    is JsonArray -> return JsonObject(mapOf("value" to el))
+                    else -> Unit
+                }
+            } catch (_: Throwable) {
+                // 尝试下一个候选
+            }
+        }
+        return null
+    }
+
+    private fun JsonObject.str(key: String): String {
+        val p = this[key] as? JsonPrimitive ?: return ""
+        return p.contentOrNull?.trim().orEmpty()
+    }
+
+    private fun JsonObject.doubleValue(key: String): Double? {
+        val p = this[key] as? JsonPrimitive ?: return null
+        val v = p.contentOrNull?.trim()?.toDoubleOrNull() ?: return null
+        return if (v.isFinite()) v else null
+    }
+
+    private fun JsonObject.intValue(key: String): Int? {
+        val p = this[key] as? JsonPrimitive ?: return null
+        val v = p.contentOrNull?.trim()?.toDoubleOrNull() ?: return null
+        if (!v.isFinite()) return null
+        return v.coerceIn(-100000.0, 100000.0).toInt()
+    }
+
+    private fun JsonObject.array(key: String): List<JsonObject> =
+        (this[key] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: emptyList()
+
+    private fun JsonObject.strList(key: String): List<String> {
+        val arr = this[key] as? JsonArray ?: return emptyList()
+        return arr.mapNotNull { el ->
+            (el as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }.take(8)
+    }
+}

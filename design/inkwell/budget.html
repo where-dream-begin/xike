@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="app">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>预算 · 习刻</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .phone { box-sizing: border-box; max-width: 390px; min-height: 100vh; margin: 0 auto; display: flex; flex-direction: column; background: var(--color-bg); }
+  .screen-body { flex: 1; display: grid; align-content: start; }
+  .limit { border-top: var(--rule-thick) solid var(--color-rule); padding-top: var(--space-3); }
+  .limit-big { font: var(--weight-heavy) var(--text-4xl)/1.1 var(--font-serif); font-variant-numeric: var(--numeric); }
+  .limit-big small { font-size: var(--text-lg); color: var(--color-muted); font-weight: var(--weight-regular); }
+  .meter { height: 12px; margin-top: var(--space-3); background: var(--color-surface-2); border-radius: var(--radius-sm); overflow: hidden; display: flex; }
+  .meter i { display: block; height: 100%; }
+  .meter .food { background: var(--color-accent); }
+  .meter .study { background: var(--ink-4); }
+  .meter .other { background: var(--ink-2); }
+  .legend { display: flex; gap: var(--space-3); flex-wrap: wrap; margin-top: var(--space-2); }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; font: var(--text-xs)/1 var(--font-sans); color: var(--color-muted); }
+  .legend i { width: 10px; height: 10px; border-radius: var(--radius-sm); }
+  table.ledger { width: 100%; border-collapse: collapse; font-family: var(--font-sans); font-size: var(--text-sm); }
+  table.ledger th { text-align: left; font-weight: var(--weight-semibold); color: var(--color-muted); padding: var(--space-2) 0; border-bottom: var(--rule-mid) solid var(--color-rule); font-size: var(--text-xs); letter-spacing: 0.08em; }
+  table.ledger td { padding: var(--space-3) 0; border-bottom: var(--rule-thin) solid var(--color-line); font-variant-numeric: var(--numeric); }
+  table.ledger td.amt, table.ledger th.amt { text-align: right; font-weight: var(--weight-medium); }
+  tr.is-marked td { background: var(--color-danger-soft); color: var(--color-danger); }
+</style>
+</head>
+<body class="paper">
+<div class="phone">
+  <header class="topbar">
+    <button class="btn btn-ghost btn-icon" aria-label="返回"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <span class="topbar-title">预算</span>
+    <span class="tag" style="margin-right:8px;">12 月</span>
+  </header>
+
+  <main class="screen-body">
+    <section class="limit">
+      <p class="kicker">月度限额<span class="sep"></span>2026 年 12 月</p>
+      <p class="limit-big">¥ 1,286 <small>/ ¥ 2,000</small></p>
+      <div class="meter">
+        <i class="food" style="width:34%"></i>
+        <i class="study" style="width:21%"></i>
+        <i class="other" style="width:9%"></i>
+      </div>
+      <div class="legend">
+        <span><i style="background:var(--color-accent)"></i>餐饮 34%</span>
+        <span><i style="background:var(--ink-4)"></i>学习 21%</span>
+        <span><i style="background:var(--ink-2)"></i>其他 9%</span>
+        <span style="color:var(--color-text);">余 <b class="num">¥ 714</b> · 日均可用 <b class="num">¥ 51</b></span>
+      </div>
+    </section>
+
+    <aside class="notice notice-warning">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 4l9 16H3L12 4z"/><path d="M12 10v4M12 17h.01"/></svg>
+      <p class="notice-title">餐饮已用掉 68% 的类目额度</p>
+      <p class="notice-text">按当前节奏月底会超 ¥ 120，要不要把额度调到 ¥ 600？</p>
+      <span class="notice-action"><button class="btn btn-sm">调整</button></span>
+    </aside>
+
+    <section>
+      <div class="section-head"><h2 class="h3">记一笔</h2></div>
+      <div class="field" style="margin-top:var(--space-3);">
+        <label class="label" for="amt">金额（元）</label>
+        <div class="input-group">
+          <input class="input" id="amt" inputmode="decimal" placeholder="0.00" aria-label="金额">
+          <select class="select" aria-label="分类" style="border-radius:0 var(--radius-sm) var(--radius-sm) 0;">
+            <option>餐饮</option><option>学习</option><option>交通</option><option>其他</option>
+          </select>
+        </div>
+        <p class="hint">支出记正数；收入选「收入」类型会以松绿入账。</p>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);margin-top:var(--space-3);">
+        <button class="btn btn-secondary">今天 · 12-26</button>
+        <button class="btn">记下这笔</button>
+      </div>
+    </section>
+
+    <section>
+      <table class="ledger">
+        <caption style="caption-side:top;text-align:left;padding-bottom:var(--space-2);font:var(--weight-bold) var(--text-xl)/1.4 var(--font-serif);letter-spacing:0.06em;">最近流水</caption>
+        <thead>
+          <tr><th>日期</th><th>说明</th><th class="amt">金额</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>12-26</td><td>食堂晚餐</td><td class="amt">- ¥ 22</td></tr>
+          <tr><td>12-26</td><td>错题本 · 书店</td><td class="amt">- ¥ 38</td></tr>
+          <tr class="is-marked"><td>12-25</td><td>奶茶（本周第 4 杯）</td><td class="amt">- ¥ 18</td></tr>
+          <tr><td>12-25</td><td>地铁通勤</td><td class="amt">- ¥ 6</td></tr>
+          <tr><td>12-24</td><td>兼职家教</td><td class="amt" style="color:var(--color-success);">+ ¥ 200</td></tr>
+        </tbody>
+      </table>
+      <p class="meta" style="margin-top:var(--space-2);">胭脂底为类目内超标消费<span class="sep"></span>金额一律两位小数入账</p>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <a href="pomodoro.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/></svg>番茄钟</a>
+    <a href="todos.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>待办</a>
+    <a href="sleep.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 14a8 8 0 1 1-9.9-9.9A7 7 0 0 0 20 14z"/></svg>作息</a>
+    <a href="dashboard.html" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>看板</a>
+  </nav>
+</div>
+</body>
+</html>

@@ -1,0 +1,24 @@
+/* 习刻 App 层覆盖：在 tokens.css、components.css 之后引入。
+   1) 灵动岛避让（顶部 46px 不放内容）；2) 触控目标 ≥44px（移动端规范）；
+   3) 共用排版修正：栏目头不折行、排行数据不换行、输入组挤压修复。 */
+
+.phone { padding-top: 46px; }
+
+/* 触控目标 */
+.topbar .btn-icon { width: 44px; }
+.btn { min-height: 44px; }
+.btn-sm { min-height: 44px; }
+.masthead-nav a { min-height: 44px; min-width: 44px; justify-content: center; }
+.segmented .tab { height: 44px; }
+.input, .select, .textarea { min-height: 44px; }
+.section-head > a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; justify-content: flex-end; }
+
+/* 输入组：输入框占余宽，下拉不挤压 */
+.input-group > .input { flex: 1 1 auto; width: auto; min-width: 100px; }
+.input-group > .select { flex: 0 0 auto; width: auto; }
+
+/* 排版修正 */
+.section-head > .h3, .section-head > h2, .section-head > h3 { white-space: nowrap; }
+.rank-list .meta { flex-wrap: nowrap; }
+.rank-list .meta > span { white-space: nowrap; }
+.screen-body { padding: var(--space-4) var(--space-5) var(--space-6); gap: var(--space-5); }

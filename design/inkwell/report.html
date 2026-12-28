@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="app">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>学习报告 · 习刻</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .phone { box-sizing: border-box; max-width: 390px; min-height: 100vh; margin: 0 auto; display: flex; flex-direction: column; background: var(--color-bg); }
+  .screen-body { flex: 1; display: grid; align-content: start; }
+  .rep { padding: var(--space-5) 0; border-bottom: var(--rule-thin) solid var(--color-line); display: grid; gap: var(--space-2); }
+  .rep-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
+  .rep-score { font: var(--weight-heavy) var(--text-3xl)/1 var(--font-serif); font-variant-numeric: var(--numeric); }
+  .rep-score small { font-size: var(--text-sm); color: var(--color-muted); font-weight: var(--weight-regular); }
+  .rep-title { margin: 0; font: var(--weight-bold) var(--text-xl)/1.4 var(--font-serif); }
+  .rep-dek { margin: 0; font: var(--weight-regular) var(--text-md)/1.8 var(--font-kai); color: var(--color-muted); }
+  .feat { border-top: var(--rule-thick) solid var(--color-rule); padding-top: var(--space-4); display: grid; gap: var(--space-3); }
+</style>
+</head>
+<body class="paper">
+<div class="phone">
+  <header class="topbar">
+    <button class="btn btn-ghost btn-icon" aria-label="返回"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <span class="topbar-title">学习报告</span>
+    <button class="btn btn-ghost btn-icon" aria-label="重新生成"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg></button>
+  </header>
+
+  <main class="screen-body">
+    <section class="feat">
+      <p class="kicker">今日报告<span class="sep"></span>2026-12-26</p>
+      <div class="rep-head">
+        <p class="rep-title" style="font-size:var(--text-2xl);">稳定推进</p>
+        <p class="rep-score">86<small> / 100</small></p>
+      </div>
+      <p class="rep-dek">今天完成 3 个番茄、专注 75 分钟，节奏比昨天稳；数学是主场。夜里 0 点后才睡，明早的第一格建议排轻任务。</p>
+      <p class="meta"><span class="tag tag-info">AI 生成</span><span>生成于 21:34</span><span class="sep"></span><span>完成 3 · 专注 75 分钟 · 复习 12 张</span></p>
+      <div style="display:flex;gap:var(--space-3);">
+        <button class="btn">看今日总结</button>
+        <button class="btn btn-secondary">换个说法</button>
+      </div>
+    </section>
+
+    <section id="history">
+      <div class="section-head"><h2 class="h3">近 14 天</h2><span class="meta">12 条 · 倒序</span></div>
+      <div>
+        <article class="rep">
+          <div class="rep-head">
+            <p class="kicker-ink kicker">12-25</p>
+            <p class="rep-score" style="font-size:var(--text-2xl);">78<small> / 100</small></p>
+          </div>
+          <p class="rep-title">状态波动</p>
+          <p class="rep-dek">上午状态很好，午后掉了一截；英语按计划完成，数学错题只做了一半。</p>
+          <p class="meta"><span class="tag">本地规则</span><span class="sep"></span><span>完成 2 · 专注 60 分钟</span></p>
+        </article>
+        <article class="rep">
+          <div class="rep-head">
+            <p class="kicker-ink kicker">12-24</p>
+            <p class="rep-score" style="font-size:var(--text-2xl);">92<small> / 100</small></p>
+          </div>
+          <p class="rep-title">高效专注</p>
+          <p class="rep-dek">四个番茄全部走完，阅读也读完了整章——这是本周最完整的一天。</p>
+          <p class="meta"><span class="tag tag-info">AI 生成</span><span class="sep"></span><span>完成 4 · 专注 130 分钟</span></p>
+        </article>
+        <article class="rep">
+          <div class="rep-head">
+            <p class="kicker-ink kicker">12-23</p>
+            <p class="rep-score" style="font-size:var(--text-2xl);">64<small> / 100</small></p>
+          </div>
+          <p class="rep-title">疲惫低效</p>
+          <p class="rep-dek">只睡了 5 小时 40 分，两个番茄都中途换了任务；今晚早点休息。</p>
+          <p class="meta"><span class="tag">本地规则</span><span class="sep"></span><span>完成 1 · 专注 45 分钟</span></p>
+        </article>
+      </div>
+      <p class="meta" style="margin-top:var(--space-3);justify-content:center;display:flex;">同一天重复生成会覆盖上一版<span class="endmark"></span></p>
+    </section>
+  </main>
+
+  <nav class="tabbar">
+    <a href="pomodoro.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/></svg>番茄钟</a>
+    <a href="todos.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>待办</a>
+    <a href="sleep.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 14a8 8 0 1 1-9.9-9.9A7 7 0 0 0 20 14z"/></svg>作息</a>
+    <a href="dashboard.html" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>看板</a>
+  </nav>
+</div>
+</body>
+</html>

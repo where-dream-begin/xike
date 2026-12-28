@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">习刻</string>
+    <!-- 0.4.2 支付后自动记账（通知监听 / 无障碍两个服务共用显示名） -->
+    <string name="auto_record_service_label">习刻 · 自动记账</string>
+    <string name="accessibility_payment_desc">只读取支付宝与微信的付款结果文字，用于自动记一笔账；不读取其他应用，也不上传任何内容。</string>
+    <!-- 0.4.3 严格模式最高等级 -->
+    <string name="strict_guard_service_label">习刻 · 严格守护</string>
+    <string name="accessibility_strict_desc">严格模式锁定期间，如果你切到桌面或其他应用，会立刻把你拉回习刻。只读取当前应用的包名，不读取任何界面文字。</string>
+</resources>

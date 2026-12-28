@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="app">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>习刻 × 墨刻 Inkwell · 设计总览</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .wrap { box-sizing: border-box; max-width: var(--measure-wide); margin: 0 auto; padding: 56px var(--space-5) var(--space-9); }
+  .screen-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: var(--space-4); margin-top: var(--space-5); }
+  .screen-card { display: block; box-sizing: border-box; padding: var(--space-4); border: var(--rule-thin) solid var(--color-line); border-radius: var(--radius-lg); background: var(--color-surface); color: var(--color-text); text-decoration: none; transition: border-color var(--dur) var(--ease); }
+  .screen-card:hover { border-color: var(--color-text); }
+  .screen-card .h4 { margin: var(--space-2) 0 4px; }
+  .screen-card .no { font: var(--weight-heavy) var(--text-xl)/1 var(--font-serif); color: var(--color-accent); }
+  .swatches { display: flex; gap: var(--space-3); flex-wrap: wrap; margin-top: var(--space-3); }
+  .swatch { display: inline-flex; align-items: center; gap: var(--space-2); font: var(--text-sm)/1 var(--font-sans); color: var(--color-muted); }
+  .swatch i { width: 18px; height: 18px; border: var(--rule-thin) solid var(--color-line); border-radius: var(--radius-sm); }
+</style>
+</head>
+<body class="paper">
+<div class="wrap">
+  <header class="masthead">
+    <div class="masthead-top"><span>2026-12-26 · 星期六</span><span>习刻 Inkwell 设稿 v1</span></div>
+    <h1 class="masthead-title"><span class="seal seal-lg">习刻</span>墨刻习刊</h1>
+    <p class="dek" style="text-align:center;max-width:30em;margin:0 auto;font-size:var(--text-lg);">给「习刻」学习 App 做的一套新界面：暖白纸、近黑墨、一点朱砂，宋体报头、黑体控件，细线分栏。</p>
+    <nav class="masthead-nav">
+      <a href="index.html" aria-current="page">总览</a>
+      <a href="pomodoro.html">番茄钟</a>
+      <a href="todos.html">待办</a>
+      <a href="focus.html">学习桌面</a>
+      <a href="sleep.html">作息</a>
+      <a href="dashboard.html">看板</a>
+      <a href="budget.html">预算</a>
+      <a href="report.html">报告</a>
+    </nav>
+  </header>
+
+  <section style="margin-top:var(--space-7);">
+    <div class="section-head"><h2 class="h3">屏幕清单</h2><span class="meta">八屏</span></div>
+    <div class="screen-grid">
+      <a class="screen-card" href="pomodoro.html"><span class="no">01</span><p class="h4">番茄钟</p><p class="meta">报头 · 环形倒计时 · 今日要目 · AI 按语</p></a>
+      <a class="screen-card" href="todos.html"><span class="no">02</span><p class="h4">待办</p><p class="meta">分段筛选 · AI 生成 · 优先级标签</p></a>
+      <a class="screen-card" href="focus.html"><span class="no">03</span><p class="h4">学习桌面</p><p class="meta">专注态 · 白名单 · 三秒确认弹窗</p></a>
+      <a class="screen-card" href="sleep.html"><span class="no">04</span><p class="h4">作息</p><p class="meta">打卡 · 睡眠表 · 星级</p></a>
+      <a class="screen-card" href="dashboard.html"><span class="no">05</span><p class="h4">数据看板</p><p class="meta">墨色柱图 · 圆环 · 排行 · 周月切换</p></a>
+      <a class="screen-card" href="budget.html"><span class="no">06</span><p class="h4">预算</p><p class="meta">限额进度 · 记账表单 · 超支提醒</p></a>
+      <a class="screen-card" href="report.html"><span class="no">07</span><p class="h4">学习报告</p><p class="meta">报告流 · 分类签 · 文章头样例</p></a>
+      <a class="screen-card" href="report.html#history"><span class="no">08</span><p class="h4">报告历史</p><p class="meta">十四天倒序 · 来源标记</p></a>
+    </div>
+  </section>
+
+  <section style="margin-top:var(--space-7);">
+    <div class="section-head"><h2 class="h3">色彩与字体</h2><span class="meta">墨刻 Inkwell</span></div>
+    <div class="swatches">
+      <span class="swatch"><i style="background:#F5F1E8"></i>纸 #F5F1E8</span>
+      <span class="swatch"><i style="background:#1B1915"></i>墨 #1B1915</span>
+      <span class="swatch"><i style="background:#B3341C"></i>朱砂 #B3341C</span>
+      <span class="swatch"><i style="background:#ECE6D9"></i>次表面</span>
+      <span class="swatch"><i style="background:#2E6B4A"></i>松绿</span>
+      <span class="swatch"><i style="background:#A0263F"></i>胭脂</span>
+    </div>
+    <p class="meta" style="margin-top:var(--space-3);">标题与计时数字用宋体 <b>Song serif</b>，控件与导航用黑体 <b>system sans</b>，按语与摘句用楷体；三套主题（纸 / 米黄 / 夜读）由 tokens.css 提供。</p>
+  </section>
+
+  <footer class="rule-double" style="margin-top:var(--space-8);padding-top:var(--space-4);">
+    <p class="meta">习刻 · AI 时间管理与学习状态跟踪<span class="sep"></span>界面设稿<span class="endmark"></span></p>
+  </footer>
+</div>
+</body>
+</html>

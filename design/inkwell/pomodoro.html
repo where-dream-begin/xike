@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="dsh-design" content="app">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>番茄钟 · 习刻</title>
+<link rel="stylesheet" href="tokens.css">
+<link rel="stylesheet" href="components.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .phone { box-sizing: border-box; max-width: 390px; min-height: 100vh; margin: 0 auto; display: flex; flex-direction: column; }
+  .screen-body { flex: 1; display: grid; align-content: start; }
+  .timer { position: relative; display: grid; justify-items: center; align-content: center; gap: var(--space-3); min-height: 268px; padding-top: var(--space-2); }
+  .timer-stage { position: relative; display: grid; justify-items: center; align-content: center; width: 100%; min-height: 246px; }
+  .timer-ring { position: absolute; top: 6px; width: 232px; height: 232px; border-radius: 50%; background: conic-gradient(var(--color-accent) calc(var(--p, 65) * 1%), var(--color-line) 0); -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 5px)); mask: radial-gradient(farthest-side, transparent calc(100% - 5px), #000 calc(100% - 5px)); }
+  .timer-inner { position: relative; z-index: 1; text-align: center; margin-top: var(--space-5); }
+  .timer-time { margin: 8px 0 0; font: var(--weight-heavy) 64px/1 var(--font-serif); font-variant-numeric: var(--numeric); letter-spacing: 0.02em; color: var(--color-text); }
+  .timer-cap { position: static; display: flex; gap: var(--space-2); align-items: center; font: var(--text-sm)/1 var(--font-sans); color: var(--color-muted); font-variant-numeric: var(--numeric); }
+  .stat-row { display: grid; grid-template-columns: repeat(3, 1fr); border-top: var(--rule-thin) solid var(--color-line); border-bottom: var(--rule-thin) solid var(--color-line); padding: var(--space-3) 0; }
+  .stat { text-align: center; }
+  .stat b { display: block; font: var(--weight-bold) var(--text-xl)/1.2 var(--font-serif); font-variant-numeric: var(--numeric); color: var(--color-text); }
+  .stat span { font: var(--text-sm)/1.4 var(--font-sans); color: var(--color-muted); letter-spacing: 0.06em; }
+  .stat + .stat { border-left: var(--rule-thin) solid var(--color-line); }
+  .actions { display: grid; gap: var(--space-3); }
+</style>
+</head>
+<body class="paper">
+<div class="phone">
+  <header class="masthead" style="padding:var(--space-3) var(--space-5) 0;">
+    <div class="masthead-top"><span>2026-12-26 · 星期六</span><span>今日第 <b class="num">3</b> 个番茄</span></div>
+    <h1 class="masthead-title" style="font-size:var(--text-xl);"><span class="seal">习刻</span>习刻</h1>
+    <nav class="masthead-nav">
+      <a href="pomodoro.html" aria-current="page">番茄钟</a>
+      <a href="todos.html">待办</a>
+      <a href="sleep.html">作息</a>
+      <a href="report.html">报告</a>
+    </nav>
+  </header>
+
+  <main class="screen-body">
+    <section class="timer">
+      <div class="timer-stage">
+        <div class="timer-ring" style="--p:65"></div>
+        <div class="timer-inner">
+          <p class="kicker" style="justify-content:center;">专注中<span class="sep"></span>背单词数学</p>
+          <p class="timer-time">16:18</p>
+        </div>
+      </div>
+      <div class="timer-cap"><span class="progress-ring" style="--p:65"></span>已专注 <span class="num">8:42</span> · 还剩 <span class="num">16:18</span></div>
+    </section>
+
+    <div class="actions">
+      <button class="btn btn-lg btn-block">暂停计时</button>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:var(--space-3);">
+        <button class="btn btn-secondary">提前结束</button>
+        <button class="btn btn-secondary">切出桌面</button>
+      </div>
+    </div>
+
+    <section>
+      <div class="stat-row">
+        <div class="stat"><b class="num">3</b><span>今日番茄</span></div>
+        <div class="stat"><b class="num">75</b><span>专注分钟</span></div>
+        <div class="stat"><b class="num">2/5</b><span>待办完成</span></div>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head"><h2 class="h3">今日要目</h2><a href="todos.html">全部待办 →</a></div>
+      <ul class="list">
+        <li>
+          <span class="progress-ring" style="--p:100"></span>
+          <span class="grow"><span class="h4" style="font-family:var(--font-serif);font-size:var(--text-md);">今晚复习作业</span>
+          <span class="meta" style="display:flex;"><span>英语</span><span class="sep"></span><span class="num">30 分钟</span><span class="sep"></span><span>已完成</span></span></span>
+          <span class="tag tag-success">完成</span>
+        </li>
+        <li>
+          <span class="progress-ring" style="--p:40"></span>
+          <span class="grow"><span class="h4" style="font-family:var(--font-serif);font-size:var(--text-md);">背单词数学</span>
+          <span class="meta" style="display:flex;"><span>综合</span><span class="sep"></span><span class="num">30 分钟</span><span class="sep"></span><span>进行中</span></span></span>
+          <span class="tag tag-accent">专注中</span>
+        </li>
+        <li>
+          <span class="progress-ring" style="--p:0"></span>
+          <span class="grow"><span class="h4" style="font-family:var(--font-serif);font-size:var(--text-md);">整理错题本</span>
+          <span class="meta" style="display:flex;"><span>数学</span><span class="sep"></span><span class="num">45 分钟</span></span></span>
+          <span class="tag">待办</span>
+        </li>
+      </ul>
+    </section>
+
+    <aside class="notice notice-info">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
+      <p class="notice-title">学习教练</p>
+      <p class="notice-text">昨天同一时段你完成了 2 个番茄——今天节奏不错，把错题本排进下一格？</p>
+      <span class="notice-action"><button class="btn btn-sm">去排程</button></span>
+    </aside>
+  </main>
+
+  <nav class="tabbar">
+    <a href="pomodoro.html" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l3 2M9 2h6"/></svg>番茄钟</a>
+    <a href="todos.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 6h16M4 12h16M4 18h10"/></svg>待办</a>
+    <a href="sleep.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M20 14a8 8 0 1 1-9.9-9.9A7 7 0 0 0 20 14z"/></svg>作息</a>
+    <a href="dashboard.html"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>看板</a>
+  </nav>
+</div>
+</body>
+</html>

@@ -1,0 +1,53 @@
+{
+  "screens": {
+    "index.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    },
+    "dashboard.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    },
+    "sleep.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    },
+    "focus.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    },
+    "todos.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    },
+    "pomodoro.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    },
+    "budget.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    },
+    "report.html": {
+      "original": {
+        "kind": "app",
+        "size": "390x844"
+      }
+    }
+  },
+  "format": "dsh-design-studio/page-settings@1"
+}

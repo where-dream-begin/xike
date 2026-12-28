@@ -161,6 +161,7 @@
 | E-156 | 2026-12-28 | 0.4.2 预算 AI | 已解决 | 支付宝付款通知因含「收款方」三字被误判成收入，自动记账记成 +¥ |
 | E-157 | 2026-12-28 | 0.4.2 预算 AI | 已解决 | 预算页加三个按钮后流水列表整块消失（LazyColumn weight(1f) 被压成 0 高） |
 | E-158 | 2026-12-28 | 0.4.3 严格模式 | 已解决 | 屏幕固定只在开关切换时调用一次，Activity 重建/锁屏解锁后固定丢失，按 Home 直接回桌面 |
+| E-175 | 2026-12-29 | 仓库迁移 | 已解决 | 首次推送 GitHub 被拒：无 .gitignore 的初始提交把 .gradle-home 等缓存纳入，超 100MB 单文件限制 |
 
 ## E-055：020 未列 goalRepository 容器接线（A4，已解决，规格清单遗漏）
 
@@ -908,3 +909,10 @@ easoningTokens；全量单测 515/515 通过。
 - **原因**：Compose 的 `padding` 重载只允许 `horizontal + vertical` 或 `start/top/end/bottom` 组合，不能把 `horizontal` 与单边 `top/bottom` 混用。
 - **解决方法**：改为 `padding(start = 6.dp, end = 6.dp, top = 1.dp[, bottom = 5.dp])` 后编译通过。
 - **守则**：设置非对称内边距统一用 `start/top/end/bottom` 四个命名参数，避免与 `horizontal/vertical` 混用。
+
+## E-175：推送 GitHub 被拒——初始提交误含 gradle 缓存导致超 100MB 单文件限制（已解决）
+
+- **错误原文**：`remote: error: File .gradle-home/caches/8.14.3/generated-gradle-jars/gradle-api-8.14.3.jar is 176.73 MB; this exceeds GitHub's file size limit of 100.00 MB`，`remote: error: GH001: Large files detected`，`! [remote rejected] main -> main (pre-receive hook declined)`。
+- **原因**：该仓库此前无远程、无 `.gitignore`，所有工作区文件（1.1GB 缓存/备份/APK/截图）被暂存，且存在一个并行工具自动生成的 `first commit` 把全部缓存纳入历史；仅重置索引后新提交仍以该提交为父，推送仍会携带父提交对象。
+- **解决方法**：新增根目录 `.gitignore` 排除构建缓存、设备备份、截图、日志、APK、本地脚本与第三方参考资料；删除旧索引重新 `git add -A`（仅 489 个源码/文档/设计文件）；用 `git commit-tree HEAD^{tree}` 重建无父根提交替换 main，`git reflog expire --expire=now --all && git gc --prune=now` 清除残留对象（仓库从 1.1GB 降至 2.14MiB）；设置 `origin` 为 `https://github.com/where-dream-begin/xike.git` 并推送成功。
+- **守则**：新仓库首次提交前必须先落 `.gitignore` 并检查最大文件；Windows 代理下推送无输出时先确认已在后台进行；提交前用 `git rev-list --objects HEAD` 核对可达对象数量与顶层目录，警惕工具自动生成的初始提交混入构建产物。

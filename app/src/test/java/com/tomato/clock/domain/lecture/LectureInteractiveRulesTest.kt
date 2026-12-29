@@ -43,7 +43,7 @@ class LectureInteractiveRulesTest {
 
         val fallback = LectureWarmupRules.resolve(lesson())
         assertTrue(fallback.isNotEmpty())
-        assertTrue(fallback.first().question.contains("先想一想"))
+        assertTrue(fallback.first().question.contains("先从哪里入手"))
     }
 
     @Test

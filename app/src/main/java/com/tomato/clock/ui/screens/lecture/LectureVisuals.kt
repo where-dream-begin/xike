@@ -411,3 +411,10 @@ private fun DrawScope.drawLectureBars(v: LectureVisual, progress: Float, p: Glas
         drawCanvasLabel(b.label.take(8), cx, h - 8.dp.toPx(), p.muted, 10f, Paint.Align.CENTER)
     }
 }
+
+/** 0.4.40：画布进度缓动（原在动画播放器里，播放器移除后随画布保留）。 */
+private fun easeOutCubic(t: Float): Float {
+    val c = t.coerceIn(0f, 1f)
+    val inv = 1f - c
+    return 1f - inv * inv * inv
+}

@@ -66,6 +66,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -310,7 +312,7 @@ fun LectureScreen(
         Column(Modifier.fillMaxSize()) {
             GlassTopbar(
                 title = "AI 讲题",
-                subtitle = if (chatScopeType >= 0) "原 AI 对话的讲题视图 · 历史与资料已共享" else "读题 · 规范题 · 检索 · 备课 · 动画授课",
+                subtitle = if (chatScopeType >= 0) "原 AI 对话的讲题视图 · 历史与资料已共享" else "读题 · 规范题 · 检索 · 备课 · 板书讲解",
                 onBack = onClose,
                 trailing = {
                     when {
@@ -589,7 +591,7 @@ private fun LectureInputPage(
             Text("把题目交给我，", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Black, fontSize = 30.sp, lineHeight = 37.sp, color = p.text)
             Text("一步一步讲明白。", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Black, fontSize = 30.sp, lineHeight = 37.sp, color = p.accent)
             Spacer(Modifier.height(6.dp))
-            Text("不是直接甩答案：先读题、重写规范题、联网查知识，再备课，用数学动画和语音同步把推理讲透。", fontSize = 12.5.sp, lineHeight = 20.sp, color = p.muted)
+            Text("不是直接甩答案：先读题、重写规范题、联网查知识，再备课，然后一步一步讲板书给你看。", fontSize = 12.5.sp, lineHeight = 20.sp, color = p.muted)
         }
 
         GlassSurface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(26.dp), strong = true) {
@@ -656,7 +658,7 @@ private fun LectureInputPage(
                 Column(Modifier.weight(1f)) {
                     Text("看示例：二次函数最值", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = p.text)
                     Spacer(Modifier.height(3.dp))
-                    Text("不用 AI 与网络，直接体验 7 步教案 + 函数动画 + 参数滑块 + 语音同步授课", fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted)
+                    Text("不用 AI 与网络，直接体验 7 步板书讲解", fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted)
                 }
                 Spacer(Modifier.width(8.dp))
                 Text("→", fontSize = 20.sp, color = p.accent)
@@ -1030,83 +1032,115 @@ private fun LectureResultPage(
 ) {
     var currentStep by remember(lesson.createdAt) { mutableIntStateOf(0) }
     var askStepTarget by remember(lesson.createdAt) { mutableStateOf<Int?>(null) }
-    val warmups = remember(lesson.createdAt, lesson.warmups, lesson.quickChecks) {
-        LectureWarmupRules.resolve(lesson)
+    // 0.4.40：备课完成页只留「开始授课」；点开始后进入一步一屏的板书讲解界面
+    var boardOpen by remember(lesson.createdAt) { mutableStateOf(false) }
+    var panelOpen by remember(lesson.createdAt) { mutableStateOf(false) }
+    var teachBackOpen by remember(lesson.createdAt) { mutableStateOf(false) }
+    var insightOpen by remember(lesson.createdAt) { mutableStateOf(false) }
+    val openAsk: (Int) -> Unit = { idx ->
+        askStepTarget = idx
+        currentStep = idx
+        panelOpen = true
     }
-    // 0.4.39 三区固定布局：顶部固定「原题锚点」，中部滚动主舞台与互动卡片，播放器底部为全局控制条
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(top = 4.dp)) {
-        ProblemAnchorBar(problem = lesson.problem, p = p)
-        Spacer(Modifier.height(8.dp))
-    Column(
-        modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 30.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        StageRail(state, LecturePhase.READY)
-        if (lesson.demo) {
-            Text("示例课 · 本地演示（不调用 AI / 网络 / OCR）", fontSize = 11.sp, color = p.accent, modifier = Modifier.padding(horizontal = 4.dp))
-        }
-        if (!lesson.demo && (!state.generationComplete || state.continuationError != null)) {
-            GlassSurface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (state.continuationError == null) {
-                        Text("先听已写好的 ${state.generatedSteps} 步，后台继续写下一段", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.text)
-                        Text("已写完 ${state.generatedSteps}/${state.plannedSteps.coerceAtLeast(state.generatedSteps)} 步分镜；当前分镜念完会自动接上后续，无需等整份教案。", fontSize = 11.5.sp, lineHeight = 19.sp, color = p.muted)
-                    } else {
-                        Text("已写完 ${state.generatedSteps} 步，可继续听；续写中断在「${state.errorStage?.label ?: "备课"}」", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.text)
-                        Text(state.continuationError, fontSize = 11.5.sp, lineHeight = 19.sp, color = p.muted)
-                        if (state.resumeLabel.isNotBlank()) Text("将从断点继续：${state.resumeLabel}，不重跑已完成部分。", fontSize = 11.sp, color = p.accent)
-                        GlassPillButton(text = "从断点继续续写", onClick = onRetry)
-                    }
+
+    if (!boardOpen) {
+        LectureReadyPanel(
+            lesson = lesson,
+            onStart = { boardOpen = true },
+            onRetry = onRetry,
+            onBackToEdit = onBackToEdit,
+            progressNote = when {
+                lesson.demo -> "示例课 · 本地演示（不调用 AI / 网络 / OCR）"
+                !state.generationComplete && state.continuationError == null ->
+                    "已写完 ${state.generatedSteps}/${state.plannedSteps.coerceAtLeast(state.generatedSteps)} 步，其余后台继续写；现在就能开始。"
+                state.continuationError != null ->
+                    "续写中断在「${state.errorStage?.label ?: "备课"}」，可先听已写好的 ${state.generatedSteps} 步。"
+                else -> null
+            }
+        )
+    } else {
+        LectureBoardView(
+            lesson = lesson,
+            tutorTurns = state.tutorTurns,
+            onAskStep = openAsk,
+            onOpenTeachBack = {
+                onOpenTeachBack()
+                teachBackOpen = true
+            },
+            onOpenInsight = { insightOpen = true },
+            onExit = { boardOpen = false }
+        )
+    }
+
+    if (panelOpen) {
+        Dialog(
+            onDismissRequest = { panelOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 48.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    GlassPillButton(text = "关闭", onClick = { panelOpen = false })
                 }
+                Spacer(Modifier.height(8.dp))
+                LectureInteractionPanel(
+                    state = state,
+                    currentStep = currentStep,
+                    steps = lesson.steps,
+                    onConfused = onConfused,
+                    onAsk = onAsk,
+                    onAnswerQuiz = onAnswerQuiz,
+                    onRequestVariant = onRequestVariant,
+                    onToggleVariant = onToggleVariant,
+                    onClearError = onClearTutorError,
+                    askStep = askStepTarget,
+                    onClearAskStep = { askStepTarget = null }
+                )
             }
         }
-        ProblemCard(problem = lesson.problem, ocrText = state.ocrText, p = p)
-        LectureVerifyBanner(state = state, p = p)
-        LectureApproachCard(problem = lesson.problem, p = p)
-        SourcesCard(note = lesson.retrievalNote, sources = lesson.sources, onOpenUrl = onOpenUrl, p = p)
-        OutlineCard(outline = lesson.outline, lesson = lesson, p = p)
-        LecturePlayer(
-            lesson = lesson,
-            moreComing = !lesson.demo && !state.generationComplete && state.continuationError == null,
-            onStepChange = { currentStep = it },
-            warmups = warmups,
-            warmupAnswers = state.warmupAnswers,
-            warmupNotes = state.warmupNotes,
-            onAnswerWarmup = onAnswerWarmup,
-            onAnswerWarmupNote = onAnswerWarmupNote,
-            tutorTurns = state.tutorTurns,
-            onAskStep = { i ->
-                askStepTarget = i
-                currentStep = i
-            },
-            askStep = askStepTarget
-        )
-        LectureInteractionPanel(
-            state = state,
-            currentStep = currentStep,
-            steps = lesson.steps,
-            onConfused = onConfused,
-            onAsk = onAsk,
-            onAnswerQuiz = onAnswerQuiz,
-            onRequestVariant = onRequestVariant,
-            onToggleVariant = onToggleVariant,
-            onClearError = onClearTutorError,
-            askStep = askStepTarget,
-            onClearAskStep = { askStepTarget = null }
-        )
-        LectureInsightPanel(lesson = lesson, state = state)
-        LectureTeachBackCard(
-            state = state.teachBack,
-            onOpen = onOpenTeachBack,
-            onClose = onCloseTeachBack,
-            onSubmitStep = onSubmitTeachBackStep,
-            onGenerateWork = onGenerateTeachBackWork,
-            onBeginEdit = onBeginEditParagraph,
-            onCancelEdit = onCancelEditParagraph,
-            onSaveParagraph = onSaveParagraph
-        )
-        Text("AI 讲题是学习辅助：建议跟着每一步自己再推一遍，尤其注意易错点。", fontSize = 10.5.sp, lineHeight = 17.sp, color = p.muted, modifier = Modifier.padding(horizontal = 4.dp))
     }
+
+    if (teachBackOpen) {
+        Dialog(
+            onDismissRequest = { teachBackOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 48.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                LectureTeachBackCard(
+                    state = state.teachBack,
+                    onOpen = {},
+                    onClose = { teachBackOpen = false },
+                    onSubmitStep = onSubmitTeachBackStep,
+                    onGenerateWork = onGenerateTeachBackWork,
+                    onBeginEdit = onBeginEditParagraph,
+                    onCancelEdit = onCancelEditParagraph,
+                    onSaveParagraph = onSaveParagraph
+                )
+            }
+        }
+    }
+
+    if (insightOpen) {
+        Dialog(
+            onDismissRequest = { insightOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 48.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    GlassPillButton(text = "关闭", onClick = { insightOpen = false })
+                }
+                Spacer(Modifier.height(8.dp))
+                LectureInsightPanel(lesson = lesson, state = state)
+            }
+        }
     }
 }
 

@@ -47,9 +47,9 @@ object LectureWarmupRules {
             lesson.problem.approaches.firstOrNull()?.idea.orEmpty()
         }.trim()
         val question = if (method.isNotBlank()) {
-            "先想一想：看到这道题，你会先从哪里入手？（想一想再开始）"
+            "看到这道题，你会先从哪里入手？（想一想再开始）"
         } else {
-            "先想一想：看到这道题，你首先想到哪个知识点或方法？"
+            "看到这道题，你首先想到哪个知识点或方法？"
         }
         return listOf(LectureWarmup(question = question, hint = method))
     }

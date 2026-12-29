@@ -1019,3 +1019,22 @@ easoningTokens；全量单测 515/515 通过。
 - **解决方法**：规则兜底步骤改优先取 `keyPoint`；`highlightRanges` 对英文/数字关键词增加词边界检查，并合并重叠区间；修正测试期望。903/903 通过、assembleDebug 成功。
 - **守则**：互动规则先明确「答错是否算完成」的语义并写进测试；关键词高亮要避免在更长单词内部误命中。
 | E-189 | 2026-12-29 | GitHub 推送（0.4.39） | 已解决 | release 提交就绪后 push 失败：git 配置的代理 127.0.0.1:31180/31181 无进程监听，直连 github.com:443 超时/被重置；SSH 22 端口可握手但 id_ed25519 未在 GitHub 授权（Permission denied）。恢复网络后由用户代为推送成功，随后本地 fetch 正常 |
+| E-190 | 2026-12-29 | 0.4.40 删除动画播放器 | 已解决 | 删除 `LecturePlayer.kt` 后编译失败：`LectureVisuals.kt` 依赖其内部 `easeOutCubic`（3 处 Unresolved reference） | 把缓动函数随画布需求迁到 `LectureVisuals.kt` 末尾（private），画布保持可编译可用 |
+| E-191 | 2026-12-29 | 0.4.40 先想一想文案 | 已解决 | 单测 `warmupResolveUsesLessonWarmupsOrFallsBackToQuickChecks` 失败：兜底提问去掉了「先想一想：」前缀，测试仍断言该前缀 | 断言改为校验「先从哪里入手」，与界面标题「先想一想」不重复 |
+| E-192 | 2026-12-29 | 0.4.40 弹窗按钮重叠 | 已解决 | 学情/提问弹窗里「收起」按钮画在长内容中间且压住文字（竖排 Column 内滚动时按钮位置错位） | 关闭按钮移到弹窗内容顶部右侧并固定，内容在其下滚动 |
+
+## E-190：删除动画播放器后编译失败（已解决）
+- **现象**：删除 `LecturePlayer.kt`、`SceneCanvas.kt` 后 `compileDebugKotlin` 报 `LectureVisuals.kt:71/356/365 Unresolved reference 'easeOutCubic'`。
+- **原因**：`easeOutCubic` 原本定义在被删的播放器文件里，被 `LectureVisuals.kt` 跨文件复用。
+- **解决**：把该缓动函数迁到 `LectureVisuals.kt` 末尾（private），画布能力完整保留。
+- **守则**：删除被多处复用的文件前，先 grep 其中的顶层函数/常量，确认无跨文件依赖。
+
+## E-191：先想一想兜底文案改动导致单测失败（已解决）
+- **现象**：`LectureInteractiveRulesTest.warmupResolveUsesLessonWarmupsOrFallsBackToQuickChecks` 断言失败。
+- **原因**：为消除界面「先想一想：先想一想：」重复，兜底提问去掉了「先想一想：」前缀，测试仍断言该前缀。
+- **解决**：断言改为校验「先从哪里入手」。
+
+## E-192：弹窗内关闭按钮与内容重叠（已解决）
+- **现象**：学情弹窗里「收起」按钮出现在内容中间并压住文字，观感错乱。
+- **原因**：按钮放在可滚动 Column 的末尾，长内容下位置不可控。
+- **解决**：改为弹窗顶部右侧固定「关闭」，内容在其下滚动；提问弹窗同样处理。

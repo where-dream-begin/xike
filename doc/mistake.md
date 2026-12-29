@@ -162,6 +162,7 @@
 | E-157 | 2026-12-28 | 0.4.2 预算 AI | 已解决 | 预算页加三个按钮后流水列表整块消失（LazyColumn weight(1f) 被压成 0 高） |
 | E-158 | 2026-12-28 | 0.4.3 严格模式 | 已解决 | 屏幕固定只在开关切换时调用一次，Activity 重建/锁屏解锁后固定丢失，按 Home 直接回桌面 |
 | E-175 | 2026-12-29 | 仓库迁移 | 已解决 | 首次推送 GitHub 被拒：无 .gitignore 的初始提交把 .gradle-home 等缓存纳入，超 100MB 单文件限制 |
+| E-188 | 2026-12-29 | 0.4.38 互动讲题 | 已解决（单测拦截） | 新增互动规则单测首跑 3 项失败：选错也算已思考但测试断言写成 false、换我来讲兜底取 title 导致与 keyPoint 词面不重合、英文词内误高亮（ABC 里的 BC）；已修正规则与测试后 903/903 通过 |
 
 ## E-055：020 未列 goalRepository 容器接线（A4，已解决，规格清单遗漏）
 
@@ -1010,3 +1011,10 @@ easoningTokens；全量单测 515/515 通过。
 - **原因**：流水线在规范题后新增了一次复算请求，破坏了测试假 AiClient 的“按调用顺序返回规范化/备课结果”约定，`requests[1]` 被复算请求挤占。
 - **解决方法**：改为依赖注入 `LectureAnswerChecker`（默认 `null` 跳过校验，保持旧测试与轻量场景行为不变）；生产在 `AppContainer` 注入 `AiAnswerChecker(aiClient)`，校验逻辑与规则单测保持不变。
 - **守则**：在既有流水线里插入新的 AI 调用时，用可注入的校验器/钩子解耦，避免让所有既有按序编排的假客户端测试连锁失效；新增行为用独立单测覆盖。
+
+## E-188：互动讲题规则单测首跑 3 项失败（已解决）
+
+- **现象**：0.4.38 新增 `LectureInteractiveRulesTest` 首跑 3 项失败：`warmupAllDoneAndWrongOptionRetention` 断言选错后未完成；`teachBackScaffoldAndLocalJudge` 本地判定不通过；`syncFocusKeywordsMapLineToLabelAndHighlightFormula` 高亮区间数量不符。
+- **原因**：① 设计上选错也算已作答（错选会保留在板书并原地订正），测试断言写错；② 换我来讲兜底步骤优先取 `title`（只有「移项」两字），与 keyPoint 词面不重合导致本地判定失败；③ 高亮按子串匹配，把 `ABC` 里的 `BC` 也单独高亮了。
+- **解决方法**：规则兜底步骤改优先取 `keyPoint`；`highlightRanges` 对英文/数字关键词增加词边界检查，并合并重叠区间；修正测试期望。903/903 通过、assembleDebug 成功。
+- **守则**：互动规则先明确「答错是否算完成」的语义并写进测试；关键词高亮要避免在更长单词内部误命中。

@@ -147,7 +147,8 @@ private fun runAction(
                 Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}"))
             )
         KeepAliveAction.OPEN_BATTERY_SETTINGS ->
-            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            // 0.4.37：按手机厂商优先打开对应的电池/后台管理页，失败回退系统白名单列表
+            KeepAliveChecker(context).openBatterySettings()
         KeepAliveAction.OPEN_AUTOSTART_HINT -> {
             // 0.4.28：按手机厂商匹配对应自启动页，失败时兜底应用详情页
             KeepAliveChecker(context).openAutostartSettings()

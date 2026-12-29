@@ -280,6 +280,20 @@ class AppContainer(private val context: Context) {
         com.tomato.clock.service.chat.AndroidWidgetRefresher(context)
     }
 
+    /** 0.4.37：Activity 级 PomodoroViewModel 注册点（供 AI 工具控制开始/停止专注） */
+    @Volatile
+    private var pomodoroVmRef: com.tomato.clock.domain.pomodoro.PomodoroViewModel? = null
+    fun attachPomodoroViewModel(vm: com.tomato.clock.domain.pomodoro.PomodoroViewModel) {
+        pomodoroVmRef = vm
+    }
+    val chatPomodoroController: com.tomato.clock.domain.chat.tools.PomodoroController by lazy {
+        com.tomato.clock.service.chat.AndroidPomodoroController(
+            todoRepository = pomodoroContainer.todoRepository,
+            pomodoroRepository = pomodoroContainer.pomodoroRepository,
+            focusStarter = chatFocusStarter
+        ) { pomodoroVmRef }
+    }
+
     // —— 0.3.0：AI 讲题（OCR 用户自配；主 AI 做规范化/备课/讲解；联网检索沿用现有 WebSearchClient）——
     val lectureOcrClient: com.tomato.clock.domain.lecture.OcrClient by lazy {
         com.tomato.clock.domain.lecture.OcrClientImpl(settingsRepository)

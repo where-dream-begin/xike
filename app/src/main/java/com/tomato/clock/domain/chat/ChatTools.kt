@@ -92,6 +92,11 @@ object ChatTools {
     const val QUERY_EVENTS = "query_events"
     const val SET_ALARM = "set_alarm"
     const val START_TIMER = "start_timer"
+    // —— 0.4.37：开始/停止待办与学习（由工具直接驱动应用内番茄钟）——
+    const val START_TODO = "start_todo"
+    const val STOP_TODO = "stop_todo"
+    const val START_STUDY = "start_study"
+    const val STOP_STUDY = "stop_study"
     const val WRITE_NOTE = "write_note"
     const val READ_NOTE = "read_note"
 
@@ -113,7 +118,8 @@ object ChatTools {
     /** 写入/执行类工具：汇总成确认卡，用户点「全部执行」才落库 */
     val MUTATING: Set<String> = setOf(
         ADD_TODO, UPDATE_TODO, COMPLETE_TODO, DELETE_TODO, SET_GOAL_PROGRESS, SPLIT_TODO_CYCLES,
-        CREATE_EVENT, SET_ALARM, START_TIMER, WRITE_NOTE, SAVE_MEMORY, REFLECT_ON_TASK
+        CREATE_EVENT, SET_ALARM, START_TIMER, WRITE_NOTE, SAVE_MEMORY, REFLECT_ON_TASK,
+        START_TODO, STOP_TODO, START_STUDY, STOP_STUDY
     )
 
     /** 只读集合：查询清单/联网/时间/设备/健康/日历/笔记/记忆检索 */
@@ -125,7 +131,8 @@ object ChatTools {
     /** 0.2.12 核心常驻工具：每次对话都注入完整定义（高频） */
     val CORE_TOOL_NAMES: Set<String> = setOf(
         LIST_TODOS, SEARCH_HISTORY, READ_DOCUMENT, ADD_TODO, UPDATE_TODO, COMPLETE_TODO, DELETE_TODO, SET_GOAL_PROGRESS,
-        SPLIT_TODO_CYCLES, WEB_SEARCH, ASK_USER, GET_TIME, REPORT_PROGRESS, CONFIRM_ACTION, SEARCH_TOOLS, TEACH_PROBLEM, GENERATE_PODCAST
+        SPLIT_TODO_CYCLES, WEB_SEARCH, ASK_USER, GET_TIME, REPORT_PROGRESS, CONFIRM_ACTION, SEARCH_TOOLS, TEACH_PROBLEM, GENERATE_PODCAST,
+        START_TODO, STOP_TODO, START_STUDY, STOP_STUDY
     )
 
     /** 0.2.12 长尾工具：不常驻 Prompt，先调用 search_tools 查看定义，同一轮加载后可调用 */
@@ -185,6 +192,10 @@ object ChatTools {
 15. create_event {"title":"日程标题","date":"yyyy-MM-dd","time":"HH:mm","minutes":60,"detail":"备注"} —— 创建系统日历事件（写入类，需确认）
 16. set_alarm {"time":"HH:mm","date":"yyyy-MM-dd 或空","label":"闹钟标签"} —— 设置系统闹钟（写入类，需确认）
 17. start_timer {"minutes":25,"title":"专注内容"} —— 启动应用内番茄钟倒计时（写入类，需确认）
+17.1 start_todo {"id":待办id 或 "title":"标题关键词","minutes":可选} —— 开始这条待办的番茄专注（写入类，需确认）；会绑定该待办
+17.2 stop_todo {} —— 停止当前待办专注（提前结束；不足 1 分钟不计入统计；写入类，需确认）
+17.3 start_study {"minutes":可选,"title":"可选专注内容"} —— 开始自由学习计时（不绑定待办；写入类，需确认）
+17.4 stop_study {} —— 停止当前学习/专注（写入类，需确认）
 18. write_note {"name":"笔记名","content":"Markdown 正文"} —— 把复盘/计划保存为本地笔记（写入类，需确认；正文最多 2 万字）
 19. read_note {"name":"笔记名"} —— 读取本地笔记（自动执行）
 20. save_memory {"key":"短标题","content":"要长期记住的偏好/结论"} —— 写入长期记忆（写入类，需确认）；如「晚上 10 点后不想被打扰」
@@ -798,6 +809,13 @@ object ChatTools {
             }
             START_TIMER -> "启动番茄钟 ${call.int("minutes") ?: 25} 分钟" +
                 (call.str("title").takeIf { it.isNotEmpty() }?.let { "「$it」" } ?: "")
+            START_TODO -> "开始待办专注「${call.str("title").ifBlank { "#" + (call.int("id") ?: "") }}」" +
+                (call.int("minutes")?.let { " · $it 分钟" } ?: "")
+            STOP_TODO -> "停止当前待办专注"
+            START_STUDY -> "开始学习计时" +
+                (call.int("minutes")?.let { " · $it 分钟" } ?: "") +
+                (call.str("title").takeIf { it.isNotEmpty() }?.let { "「$it」" } ?: "")
+            STOP_STUDY -> "停止当前学习专注"
             WRITE_NOTE -> "保存笔记「${call.str("name")}」（${call.str("content").length} 字）"
             READ_NOTE -> "读取笔记「${call.str("name")}」（自动执行）"
             SAVE_MEMORY -> "记住「${call.str("key")}」"

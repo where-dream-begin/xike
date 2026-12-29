@@ -15,6 +15,8 @@ interface PomodoroRepository {
     /** 0.4.4：本轮专注中途修改时长后，同步会话行里的计划分钟 */
     suspend fun updatePlannedMinutes(id: Long, minutes: Int) {}
     suspend fun closeStaleSessions()
+    /** 0.4.37：丢弃一条会话（专注不足 1 分钟提前结束，不计入计时与统计） */
+    suspend fun discard(id: Long) {}
 }
 
 class PomodoroRepositoryImpl(private val dao: PomodoroDao) : PomodoroRepository {
@@ -49,6 +51,8 @@ class PomodoroRepositoryImpl(private val dao: PomodoroDao) : PomodoroRepository 
     }
 
     override suspend fun closeStaleSessions() = dao.closeStale()
+
+    override suspend fun discard(id: Long) = dao.deleteById(id)
 }
 
 interface SleepRepository {

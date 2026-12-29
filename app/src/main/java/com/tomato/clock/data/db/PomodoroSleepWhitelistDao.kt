@@ -35,6 +35,10 @@ interface PomodoroDao {
     @Query("UPDATE pomodoro_sessions SET completed = 0, endedAt = startedAt WHERE endedAt IS NULL")
     suspend fun closeStale()
 
+    /** 0.4.37：专注不足 1 分钟提前结束——直接删除会话，不计入任何统计 */
+    @Query("DELETE FROM pomodoro_sessions WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
     // 018 T2 契约扩展：备份导出/恢复
     @Query("SELECT * FROM pomodoro_sessions")
     suspend fun getAll(): List<PomodoroSessionEntity>

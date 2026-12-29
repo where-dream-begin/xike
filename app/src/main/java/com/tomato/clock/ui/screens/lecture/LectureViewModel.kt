@@ -9,6 +9,9 @@ import com.tomato.clock.domain.lecture.LectureQuickCheck
 import com.tomato.clock.domain.lecture.LectureTutorTurn
 import com.tomato.clock.domain.lecture.LectureVariant
 import com.tomato.clock.domain.lecture.LectureInteractionRules
+import com.tomato.clock.domain.lecture.LectureTeachBack
+import com.tomato.clock.domain.lecture.LectureTeachBackRules
+import com.tomato.clock.domain.lecture.LectureWarmupRules
 import com.tomato.clock.domain.lecture.LectureVerifyStatus
 import com.tomato.clock.domain.lecture.LectureCheckpoint
 import com.tomato.clock.domain.lecture.LectureDemo
@@ -38,6 +41,26 @@ import kotlinx.coroutines.launch
  * 0.4.25：有图片时先进入 [CONFIRM] 让用户核对题干，确认后再跑规范题/检索/备课。
  */
 enum class LecturePhase { INPUT, RUNNING, CONFIRM, READY, ERROR }
+
+/** 0.4.38：课后「换我来讲」角色互换状态。 */
+data class LectureTeachBackState(
+    val open: Boolean = false,
+    val startLine: String = "",
+    val expectedSteps: List<String> = emptyList(),
+    val acceptedSteps: List<String> = emptyList(),
+    val prompt: String = "",
+    val busy: Boolean = false,
+    val feedback: String? = null,
+    /** 最近一次提交的学生回答，配合 lastOk 保留错答供原地订正 */
+    val lastAttempt: String = "",
+    val lastOk: Boolean? = null,
+    val error: String? = null,
+    val complete: Boolean = false,
+    val workParagraphs: List<String> = emptyList(),
+    val workBusy: Boolean = false,
+    val workError: String? = null,
+    val editingParagraph: Int? = null
+)
 
 data class LectureUiState(
     val phase: LecturePhase = LecturePhase.INPUT,
@@ -92,6 +115,11 @@ data class LectureUiState(
     val variantBusy: Boolean = false,
     val variantError: String? = null,
     val variantRevealed: Boolean = false,
+    /** 0.4.38：「先想一想」作答记录（选项下标 / 写下想法），答错也保留在板书上 */
+    val warmupAnswers: Map<Int, Int> = emptyMap(),
+    val warmupNotes: Map<Int, String> = emptyMap(),
+    /** 0.4.38：课后「换我来讲」角色互换 */
+    val teachBack: LectureTeachBackState = LectureTeachBackState(),
     /** 0.4.34：独立复算校验结果 */
     val verifyStatus: LectureVerifyStatus? = null,
     val verifyNote: String = "",
@@ -539,6 +567,128 @@ class LectureViewModel(
         _state.update { it.copy(variantRevealed = !it.variantRevealed, variantError = null) }
     }
 
+    /* ------------------------- 0.4.38：先想一想 / 换我来讲 ------------------------- */
+
+    /** 「先想一想」选选项（只记第一次，错选会作为错答留在板书上）。 */
+    fun answerWarmup(index: Int, optionIndex: Int) {
+        _state.update { st ->
+            if (st.warmupAnswers.containsKey(index)) st
+            else st.copy(warmupAnswers = st.warmupAnswers + (index to optionIndex))
+        }
+    }
+
+    /** 无选项的「先想一想」：学生可写下想法或点「我想好了」。 */
+    fun answerWarmupNote(index: Int, note: String) {
+        val clean = note.trim().ifBlank { "（已思考）" }
+        _state.update { st ->
+            if (st.warmupNotes[index].isNullOrBlank()) st.copy(warmupNotes = st.warmupNotes + (index to clean))
+            else st
+        }
+    }
+
+    /** 打开课后「换我来讲」：AI 只给起点，学生补全剩余关键步骤。 */
+    fun openTeachBack() {
+        val lesson = _state.value.lesson ?: return
+        val scaffold = LectureTeachBackRules.resolve(lesson)
+        val expected = scaffold.steps.filter { it.isNotBlank() }
+        _state.update { st ->
+            st.copy(
+                teachBack = LectureTeachBackState(
+                    open = true,
+                    startLine = scaffold.startLine,
+                    expectedSteps = expected,
+                    prompt = LectureTeachBackRules.promptFor(0, expected),
+                    complete = expected.isEmpty()
+                )
+            )
+        }
+    }
+
+    fun closeTeachBack() {
+        _state.update { it.copy(teachBack = it.teachBack.copy(open = false, editingParagraph = null)) }
+    }
+
+    /** 学生提交「换我来讲」的一步：AI 校验是否到位，通过才计入并进入下一步。 */
+    fun submitTeachBackStep(input: String) {
+        val ans = input.trim()
+        val s = _state.value
+        val lesson = s.lesson ?: return
+        val tb = s.teachBack
+        if (!tb.open || tb.busy || tb.complete || ans.isEmpty()) return
+        val idx = tb.acceptedSteps.size
+        val expected = tb.expectedSteps.getOrNull(idx).orEmpty()
+        _state.update { it.copy(teachBack = it.teachBack.copy(busy = true, error = null, feedback = null, lastAttempt = ans, lastOk = null)) }
+        viewModelScope.launch {
+            val scaffold = LectureTeachBackRules.resolve(lesson)
+            val evaluated = runCatching {
+                pipeline.evaluateTeachBackStep(lesson, scaffold, idx, tb.acceptedSteps, ans, runModel)
+            }.getOrNull()
+            val verdict = evaluated?.getOrNull() ?: LectureTeachBackRules.judgeStep(expected, ans)
+            _state.update { st ->
+                val cur = st.teachBack
+                if (!cur.open) return@update st
+                val accepted = if (verdict.ok) cur.acceptedSteps + ans else cur.acceptedSteps
+                val done = accepted.size >= cur.expectedSteps.size
+                val nextPrompt = if (!verdict.ok) {
+                    cur.prompt
+                } else if (done) {
+                    "你已经补全全部关键步骤，可以生成自己的讲解了。"
+                } else {
+                    LectureTeachBackRules.promptFor(accepted.size, cur.expectedSteps)
+                }
+                st.copy(
+                    teachBack = cur.copy(
+                        busy = false,
+                        acceptedSteps = accepted,
+                        complete = done,
+                        prompt = nextPrompt,
+                        feedback = verdict.reply,
+                        lastAttempt = ans,
+                        lastOk = verdict.ok,
+                        error = null
+                    )
+                )
+            }
+        }
+    }
+
+    /** 补全全部关键步骤后解锁：生成以学生口吻为主的个人讲解作品。 */
+    fun generateTeachBackWork() {
+        val s = _state.value
+        val lesson = s.lesson ?: return
+        val tb = s.teachBack
+        if (!tb.complete || tb.workBusy) return
+        _state.update { it.copy(teachBack = it.teachBack.copy(workBusy = true, workError = null)) }
+        viewModelScope.launch {
+            val scaffold = LectureTeachBackRules.resolve(lesson)
+            val composed = runCatching {
+                pipeline.composeTeachBackWork(lesson, scaffold, tb.acceptedSteps, runModel)
+            }.getOrNull()
+            val paragraphs = composed?.getOrNull()?.takeIf { it.isNotEmpty() }
+                ?: LectureTeachBackRules.composeLocal(lesson, tb.acceptedSteps, scaffold)
+            _state.update { st ->
+                st.copy(teachBack = st.teachBack.copy(workBusy = false, workParagraphs = paragraphs, workError = null))
+            }
+        }
+    }
+
+    fun beginEditParagraph(index: Int) {
+        _state.update { it.copy(teachBack = it.teachBack.copy(editingParagraph = index)) }
+    }
+
+    fun cancelEditParagraph() {
+        _state.update { it.copy(teachBack = it.teachBack.copy(editingParagraph = null)) }
+    }
+
+    fun saveParagraph(index: Int, text: String) {
+        val clean = text.trim()
+        _state.update { st ->
+            val list = st.teachBack.workParagraphs.toMutableList()
+            if (index in list.indices && clean.isNotEmpty()) list[index] = clean
+            st.copy(teachBack = st.teachBack.copy(workParagraphs = list, editingParagraph = null))
+        }
+    }
+
     fun reset() {
         ++runToken
         stopTicker()
@@ -634,6 +784,9 @@ class LectureViewModel(
             tutorTurns = if (sameLesson) s.tutorTurns else emptyList(),
             confusedSteps = if (sameLesson) s.confusedSteps else emptySet(),
             quizAnswers = if (sameLesson) s.quizAnswers else emptyMap(),
+            warmupAnswers = if (sameLesson) s.warmupAnswers else emptyMap(),
+            warmupNotes = if (sameLesson) s.warmupNotes else emptyMap(),
+            teachBack = if (sameLesson) s.teachBack else LectureTeachBackState(),
             variantError = if (sameLesson) s.variantError else null,
             variantRevealed = if (sameLesson) s.variantRevealed else false,
             generationComplete = e.complete,

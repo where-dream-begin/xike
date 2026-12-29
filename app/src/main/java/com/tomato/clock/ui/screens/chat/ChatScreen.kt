@@ -1,5 +1,6 @@
 package com.tomato.clock.ui.screens.chat
 
+import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -113,6 +114,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tomato.clock.ai.AiResult
 import com.tomato.clock.data.db.ChatMessageEntity
@@ -156,6 +159,7 @@ import com.tomato.clock.ui.theme.rememberGlassPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import java.io.File
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -209,6 +213,7 @@ fun ChatScreen(
             , noteStore = container.chatNoteStore
             , memoryRepository = container.aiMemoryRepository
             , focusStarter = container.chatFocusStarter
+            , pomodoroController = container.chatPomodoroController
             , widgetRefresher = container.chatWidgetRefresher
             , workspaceRepository = container.workspaceRepository
         )
@@ -367,6 +372,50 @@ fun ChatScreen(
         // 0.4.5 需求 8：上传一开始就把 todospace 抽屉拉开，让进度直接可见。
         spaceOpen = true
         attachScope.launch { performUpload(uri, false) }
+    }
+
+    // 0.4.37：待办 AI 添加资料支持「拍照」或「选择文件」二选一
+    var showAttachChooser by remember { mutableStateOf(false) }
+    var pendingChatCameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
+    val chatCameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        StrictExternalFlow.end()
+        val uri = pendingChatCameraUri
+        pendingChatCameraUri = null
+        if (ok && uri != null && !attachBusy) {
+            importFileName = "拍照资料.jpg"
+            attachNotice = null
+            attachBusy = true
+            spaceOpen = true
+            attachScope.launch { performUpload(uri, false) }
+        } else if (ok) {
+            importProgress = null
+        }
+    }
+    val launchChatCamera: () -> Unit = {
+        val uri = runCatching {
+            val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+            val file = File.createTempFile("chat-", ".jpg", dir)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        }.getOrNull()
+        if (uri == null) {
+            attachNotice = "无法创建拍照文件，请改用「选择文件」上传"
+        } else {
+            pendingChatCameraUri = uri
+            attachNotice = null
+            importProgress = null
+            StrictExternalFlow.begin()
+            runCatching { chatCameraLauncher.launch(uri) }.onFailure {
+                StrictExternalFlow.end()
+                pendingChatCameraUri = null
+                attachNotice = "相机不可用：${it.message ?: "启动失败"}，请改用「选择文件」上传"
+            }
+        }
+    }
+    val chatCameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) launchChatCamera()
+        else attachNotice = "未授予相机权限，可在系统设置里允许后重试，或改用「选择文件」上传"
     }
 
     // 回退用户消息：VM 把原文交回 pendingEditText → 填回输入框并聚焦，供修改后重新发送
@@ -735,11 +784,10 @@ fun ChatScreen(
                         attachBusy = attachBusy,
                         attachLabel = attachLabel(importProgress),
                         onAttach = {
-                            // 0.4.4 严格模式：上传选择器临时放行；回调里立刻关闭放行窗口
+                            // 0.4.37：先让用户选择「拍照」还是「选择文件」
                             importProgress = null
                             attachNotice = null
-                            StrictExternalFlow.begin()
-                            documentPicker.launch(arrayOf("*/*"))
+                            showAttachChooser = true
                         },
                         canSend = input.isNotBlank() && !sending,
                         sending = sending,
@@ -814,6 +862,35 @@ fun ChatScreen(
 
     spaceDoc?.let { doc ->
         SpaceDocDialog(doc = doc, onDismiss = { spaceDoc = null })
+    }
+
+    // 0.4.37：添加资料方式选择（拍照 / 选择文件）
+    if (showAttachChooser) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showAttachChooser = false },
+            title = { Text("添加资料") },
+            text = {
+                Text("拍照生成照片资料，或从文件中选择文档 / 图片，解析后加入当前待办空间。")
+            },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    showAttachChooser = false
+                    val granted = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) launchChatCamera()
+                    else chatCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }) { Text("拍照") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    showAttachChooser = false
+                    // 0.4.4 严格模式：上传选择器临时放行；回调里立刻关闭放行窗口
+                    StrictExternalFlow.begin()
+                    documentPicker.launch(arrayOf("*/*"))
+                }) { Text("选择文件") }
+            }
+        )
     }
 
     // 0.4.7：本地不支持的格式 → 明确告知会上传第三方，用户同意后才调用免费在线转换 inktomd.com
@@ -1676,7 +1753,7 @@ private fun ChatComposer(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     if (showAttach) {
                         GlassPillButton(
-                            text = if (attachBusy) attachLabel else "上传资料",
+                            text = if (attachBusy) attachLabel else "添加资料",
                             onClick = onAttach,
                             enabled = !attachBusy,
                             leadingGlyph = "＋"

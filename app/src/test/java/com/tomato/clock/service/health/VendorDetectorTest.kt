@@ -38,4 +38,22 @@ class VendorDetectorTest {
         assertFalse(VendorDetector.requiresAutostartConfirm(PhoneVendor.SAMSUNG))
         assertTrue(VendorDetector.autostartComponents(PhoneVendor.OTHER).isEmpty())
     }
+
+    @Test
+    fun vendorSpecificBatterySettingsAndHintsExist() {
+        // 0.4.37：国产 ROM 都应有自家电池/后台设置页；原生与 Android 用系统白名单兜底
+        assertTrue(VendorDetector.batterySettingsComponents(PhoneVendor.XIAOMI).isNotEmpty())
+        assertTrue(VendorDetector.batterySettingsComponents(PhoneVendor.HUAWEI).isNotEmpty())
+        assertTrue(VendorDetector.batterySettingsComponents(PhoneVendor.HONOR).isNotEmpty())
+        assertTrue(VendorDetector.batterySettingsComponents(PhoneVendor.OPPO).isNotEmpty())
+        assertTrue(VendorDetector.batterySettingsComponents(PhoneVendor.VIVO).isNotEmpty())
+        assertTrue(VendorDetector.batterySettingsComponents(PhoneVendor.SAMSUNG).isNotEmpty())
+        assertTrue(VendorDetector.batterySettingsComponents(PhoneVendor.OTHER).isEmpty())
+        PhoneVendor.entries.forEach { vendor ->
+            assertTrue("$vendor 应提供后台保活指引", VendorDetector.backgroundHint(vendor).isNotBlank())
+        }
+        assertTrue(VendorDetector.backgroundHint(PhoneVendor.XIAOMI).contains("省电策略"))
+        assertTrue(VendorDetector.backgroundHint(PhoneVendor.OPPO).contains("耗电管理"))
+        assertTrue(VendorDetector.backgroundHint(PhoneVendor.VIVO).contains("后台耗电"))
+    }
 }

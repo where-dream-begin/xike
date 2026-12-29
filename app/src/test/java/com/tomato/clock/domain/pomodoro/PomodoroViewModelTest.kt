@@ -307,5 +307,36 @@ class PomodoroViewModelTest {
         assertNull(todos.get(3L)!!.completedAt)
     }
 
+    @Test
+    fun finishFocusEarly_underOneMinuteIsNotCounted() = runTest {
+        val events = mutableListOf<com.tomato.clock.domain.state.StateEvent>()
+        val earlyVm = PomodoroViewModel(repo, settings, engine, eventSink = { events += it })
+        earlyVm.startFocus()
+        clock.now = 1_000_000L + 59_999L
+        earlyVm.finishFocusEarly()
+
+        assertEquals(0, repo.finishCalls.size)
+        assertEquals(0, events.size)
+        assertEquals(PomodoroPhase.IDLE, earlyVm.uiState.value.phase)
+        assertEquals(0, earlyVm.uiState.value.focusCountToday)
+    }
+
+    @Test
+    fun finishFocusEarly_overOneMinuteIsCountedAsCompletedFocus() = runTest {
+        val events = mutableListOf<com.tomato.clock.domain.state.StateEvent>()
+        val earlyVm = PomodoroViewModel(repo, settings, engine, eventSink = { events += it })
+        earlyVm.startFocus()
+        clock.now = 1_000_000L + 3 * 60_000L
+        earlyVm.finishFocusEarly()
+
+        assertEquals(listOf(Triple(77L, 1_000_000L + 3 * 60_000L, true)), repo.finishCalls)
+        val ended = events.filterIsInstance<com.tomato.clock.domain.state.StateEvent.FocusEnded>()
+        assertEquals(1, ended.size)
+        assertEquals(3, ended.first().actualMinutes)
+        assertEquals(false, ended.first().abandoned)
+        assertEquals(PomodoroPhase.IDLE, earlyVm.uiState.value.phase)
+        assertEquals(1, earlyVm.uiState.value.focusCountToday)
+    }
+
     private suspend fun FakeTodoRepository.observeTodosValue(): List<TodoEntity> = observeTodos().first()
 }

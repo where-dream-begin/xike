@@ -222,6 +222,8 @@ private fun TomatoApp() {
             workspaceArchiver = container.todoWorkspaceArchiver
         )
     }
+    // 0.4.37：把共享 VM 注册给 AI 工具（start_todo / stop_todo / start_study / stop_study）
+    container.attachPomodoroViewModel(pomodoroVm)
     val startTodoFocus: (Long) -> Unit = { todoId ->
         val st = pomodoroVm.uiState.value
         when (TodoFocusPolicy.action(st.phase, st.todoId, todoId)) {

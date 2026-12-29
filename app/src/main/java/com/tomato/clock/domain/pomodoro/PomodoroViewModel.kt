@@ -178,6 +178,48 @@ class PomodoroViewModel(
         }
     }
 
+    /**
+     * 0.4.37：提前结束专注。
+     * - 已专注满 1 分钟：按「已完成」落库并计入本次专注分钟与今日番茄数；
+     * - 不足 1 分钟：丢弃会话，不计入计时与任何统计（避免刷番茄数/污染平均专注）。
+     * 只处理 FOCUS；BREAK 请用 [giveUp]。
+     */
+    fun finishFocusEarly() {
+        val state = _uiState.value
+        if (state.phase != PomodoroPhase.FOCUS) return
+        if (advancing || starting) return
+        advancing = true
+        viewModelScope.launch {
+            try {
+                val endedAt = engine.nowMillis()
+                val elapsedMs = (endedAt - state.phaseStartAt).coerceAtLeast(0L)
+                val counted = PomodoroFinishRules.countsAsFocus(elapsedMs)
+                val id = state.sessionDbId
+                if (id != null) {
+                    if (counted) pomodoroRepository.finish(id, endedAt, completed = true)
+                    else pomodoroRepository.discard(id)
+                }
+                if (counted) {
+                    emit(
+                        StateEvent.FocusEnded(
+                            todoId = state.todoId,
+                            plannedMinutes = ((state.phaseEndAt - state.phaseStartAt) / 60_000L).toInt(),
+                            actualMinutes = (elapsedMs / 60_000L).toInt().coerceAtLeast(1),
+                            abandoned = false,
+                            at = endedAt
+                        )
+                    )
+                }
+                _uiState.value = PomodoroUiState(
+                    focusCountToday = state.focusCountToday + if (counted) 1 else 0
+                )
+                syncForeground(_uiState.value)
+            } finally {
+                advancing = false
+            }
+        }
+    }
+
     /** UI 每 500ms 调用一次（VM 自身也会按节拍调用）；阶段到点后推进状态机 */
     fun onTick() {
         val state = _uiState.value
@@ -278,4 +320,12 @@ class PomodoroViewModel(
         else engine.remainingMillis(state)
         return engine.formatCountdown(millis)
     }
+}
+
+/** 0.4.37：番茄钟提前结束的计数规则（纯函数便于单测）。 */
+object PomodoroFinishRules {
+    /** 专注满 1 分钟才计入计时与统计；不足 1 分钟直接丢弃。 */
+    const val MIN_COUNT_MILLIS: Long = 60_000L
+
+    fun countsAsFocus(elapsedMs: Long): Boolean = elapsedMs >= MIN_COUNT_MILLIS
 }

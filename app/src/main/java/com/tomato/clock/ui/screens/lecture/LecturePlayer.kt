@@ -7,9 +7,13 @@ import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +38,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -42,7 +47,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +62,9 @@ import com.tomato.clock.domain.lecture.LectureLesson
 import com.tomato.clock.domain.lecture.LecturePlaybackPhase
 import com.tomato.clock.domain.lecture.LecturePlaybackRules
 import com.tomato.clock.domain.lecture.LectureStep
+import com.tomato.clock.domain.lecture.LectureTutorTurn
+import com.tomato.clock.domain.lecture.LectureWarmup
+import com.tomato.clock.domain.lecture.LectureWarmupRules
 import com.tomato.clock.domain.lecture.MathPretty
 import com.tomato.clock.domain.lecture.SceneState
 import com.tomato.clock.domain.lecture.voice.VoiceBoundary
@@ -66,6 +77,7 @@ import com.tomato.clock.ui.components.GlassSurface
 import com.tomato.clock.ui.components.InkToneKind
 import com.tomato.clock.ui.components.LatexMathText
 import com.tomato.clock.ui.theme.rememberGlassPalette
+import kotlinx.coroutines.delay
 
 /** 时间轴上的一句：属于第几步、要念什么、要画什么 */
 private data class CueRef(val stepIndex: Int, val cue: LectureCue)
@@ -80,7 +92,18 @@ internal fun LecturePlayer(
     lesson: LectureLesson,
     moreComing: Boolean = false,
     /** 0.4.33：告诉外层当前讲到第几步，互动面板据此定位「没听懂/追问」的步骤 */
-    onStepChange: (Int) -> Unit = {}
+    onStepChange: (Int) -> Unit = {},
+    /** 0.4.38：正式讲解前的「先想一想」提问与作答 */
+    warmups: List<LectureWarmup> = emptyList(),
+    warmupAnswers: Map<Int, Int> = emptyMap(),
+    warmupNotes: Map<Int, String> = emptyMap(),
+    onAnswerWarmup: (Int, Int) -> Unit = { _, _ -> },
+    onAnswerWarmupNote: (Int, String) -> Unit = { _, _ -> },
+    /** 0.4.38：每一步的「我要提问」与就地答疑内容 */
+    tutorTurns: List<LectureTutorTurn> = emptyList(),
+    onAskStep: (Int) -> Unit = {},
+    /** 0.4.39：正在被提问定位的步骤，对应步骤卡片高亮 */
+    askStep: Int? = null
 ) {
     val p = rememberGlassPalette()
     val lessonKey = Triple(lesson.createdAt, lesson.title, lesson.demo)
@@ -129,6 +152,21 @@ internal fun LecturePlayer(
     val spokenState = remember(lessonKey) { mutableIntStateOf(0) }
     // 当前分镜念完而后台还在写下一段：停在这里等追加，追加成功后直接接着讲，不重念最后一句。
     var waitingForMore by remember(lessonKey) { mutableStateOf(false) }
+    // 0.4.38：完成「先想一想」后进入「正式推导准备中」过渡动画，再开始分步板书讲解
+    var preparing by remember(lessonKey) { mutableStateOf(false) }
+    // 0.4.39：手写批注叠加层（人机共讲板书）
+    var annotateOn by remember(lessonKey) { mutableStateOf(false) }
+    val strokes = remember(lessonKey) { mutableStateListOf<List<Offset>>() }
+    val currentStroke = remember(lessonKey) { mutableStateListOf<Offset>() }
+    val warmupDone = LectureWarmupRules.allDone(warmups, warmupAnswers, warmupNotes)
+    LaunchedEffect(preparing) {
+        if (preparing) {
+            delay(900)
+            preparing = false
+            everPlayed = true
+            playing = true
+        }
+    }
 
     val index = cursor.coerceIn(0, timeline.lastIndex)
     val current = timeline[index]
@@ -326,19 +364,80 @@ internal fun LecturePlayer(
                     Text(MathPretty.pretty(step.keyPoint), fontSize = 12.sp, lineHeight = 19.sp, color = p.text)
                 }
             }
+            // 0.4.38：图形与公式同帧联动——当前 cue 的 focus 对象在公式/板书里同步高亮
+            if (cue.focus.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                LectureLinkedFormula(step = step, focus = cue.focus, state = stateNow)
+            }
             Spacer(Modifier.height(10.dp))
             // 0.4.30：视觉区独立成叶子组件，progress 只在其中读取，避免每帧整页重组
-            LecturePlayerStage(
-                step = step,
-                lessonSolid = lesson.scene.isSolid,
-                stateNow = stateNow,
-                focus = cue.focus,
-                newIds = newIds,
-                progressState = progressState,
-                boardText = boardText
-            )
+            Box(Modifier.fillMaxWidth()) {
+                LecturePlayerStage(
+                    step = step,
+                    lessonSolid = lesson.scene.isSolid,
+                    stateNow = stateNow,
+                    focus = cue.focus,
+                    newIds = newIds,
+                    progressState = progressState,
+                    boardText = boardText
+                )
+                // 0.4.39：手写批注——在讲解画面上直接书写/标记，人机共讲板书
+                if (annotateOn) {
+                    Canvas(
+                        Modifier.matchParentSize().pointerInput(annotateOn) {
+                            detectDragGestures(
+                                onDragStart = { off ->
+                                    currentStroke.clear()
+                                    currentStroke.add(off)
+                                },
+                                onDrag = { change, drag ->
+                                    change.consume()
+                                    val last = currentStroke.lastOrNull() ?: change.position
+                                    currentStroke.add(last + drag)
+                                },
+                                onDragEnd = {
+                                    if (currentStroke.isNotEmpty()) strokes.add(currentStroke.toList())
+                                    currentStroke.clear()
+                                },
+                                onDragCancel = {
+                                    if (currentStroke.isNotEmpty()) strokes.add(currentStroke.toList())
+                                    currentStroke.clear()
+                                }
+                            )
+                        }
+                    ) {
+                        fun drawStroke(points: List<Offset>) {
+                            for (k in 1 until points.size) {
+                                drawLine(
+                                    color = p.accent,
+                                    start = points[k - 1],
+                                    end = points[k],
+                                    strokeWidth = 2.5.dp.toPx(),
+                                    cap = StrokeCap.Round
+                                )
+                            }
+                        }
+                        strokes.forEach { drawStroke(it) }
+                        drawStroke(currentStroke)
+                    }
+                }
+            }
             Spacer(Modifier.height(10.dp))
-            LecturePlayerProgress(progressState = progressState, index = index, total = timeline.size)
+            LecturePlayerProgress(
+                progressState = progressState,
+                index = index,
+                total = timeline.size,
+                onSeek = { fraction ->
+                    // 0.4.39：拖动进度条回放任意一句；回放定位后先暂停，由用户决定继续或再听
+                    val target = (fraction * timeline.size).toInt().coerceIn(0, timeline.lastIndex)
+                    cursor = target
+                    waitingForMore = false
+                    progressState.floatValue = 0f
+                    spokenState.intValue = 0
+                    everPlayed = true
+                    playing = false
+                }
+            )
             Spacer(Modifier.height(10.dp))
             // 0.4.29：上屏固定图形/板书，下屏固定高度的滚动讲解区（朗读稿 + 当前步骤 + 全部步骤手风琴）
             // 0.4.30：朗读稿与进度改为叶子组件读取状态；自动滚动独立协程且不打断用户手动滑动。
@@ -412,11 +511,24 @@ internal fun LecturePlayer(
                     }
                     itemsIndexed(steps, key = { i, _ -> "step-$i" }) { i, s ->
                         val isCurrent = i == current.stepIndex
+                        val isAsked = askStep == i
+                        var extendOpen by remember(lessonKey, i) { mutableStateOf(false) }
                         Column(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                                .background(if (isCurrent) p.accent.copy(alpha = 0.16f) else p.chipFill)
+                                .background(
+                                    when {
+                                        isAsked -> p.accent.copy(alpha = 0.22f)
+                                        isCurrent -> p.accent.copy(alpha = 0.16f)
+                                        else -> p.chipFill
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    if (isAsked) p.accent else Color.Transparent,
+                                    RoundedCornerShape(12.dp)
+                                )
                                 // 0.4.30：视觉降噪——已讲步骤降低透明度，未讲步骤保持可读
-                                .alpha(if (!isCurrent && i < current.stepIndex) 0.55f else 1f)
+                                .alpha(if (!isCurrent && !isAsked && i < current.stepIndex) 0.55f else 1f)
                                 .clickable { jumpToStep(i) }
                                 .animateContentSize()
                                 .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -436,7 +548,10 @@ internal fun LecturePlayer(
                                     color = if (isCurrent) p.accent else if (i < current.stepIndex) p.muted else p.text,
                                     modifier = Modifier.weight(1f)
                                 )
-                                if (isCurrent) GlassBadge("当前", InkToneKind.Accent)
+                                if (isAsked) {
+                                    Spacer(Modifier.width(5.dp))
+                                    GlassBadge("提问定位", InkToneKind.Info)
+                                } else if (isCurrent) GlassBadge("当前", InkToneKind.Accent)
                             }
                             if (isCurrent) {
                                 if (s.keyPoint.isNotBlank()) {
@@ -446,6 +561,78 @@ internal fun LecturePlayer(
                                 if (s.narration.isNotBlank()) {
                                     Spacer(Modifier.height(3.dp))
                                     Text(s.narration, fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted)
+                                }
+                            }
+                            // 0.4.38：就地追问——每条步骤旁边都有「我要提问」，AI 解释直接留在这条步骤里
+                            val aiTurns = tutorTurns.filter { it.stepIndex == i && it.role == "ai" }
+                            if (aiTurns.isNotEmpty()) {
+                                val latest = aiTurns.last()
+                                Spacer(Modifier.height(5.dp))
+                                Column(
+                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                        .background(p.accent.copy(alpha = 0.10f))
+                                        .border(1.dp, p.accent.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Text("老师就地答疑", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.accent)
+                                    Text(latest.text, fontSize = 11.5.sp, lineHeight = 18.sp, color = p.text)
+                                    if (latest.board.isNotBlank()) {
+                                        LatexMathText(
+                                            text = latest.board,
+                                            dark = p.isDark,
+                                            fontSize = 12.sp,
+                                            lineHeight = 19.sp
+                                        )
+                                    }
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                GlassPillButton(
+                                    text = if (extendOpen) "收起延伸" else "延伸卡片",
+                                    onClick = { extendOpen = !extendOpen }
+                                )
+                                Spacer(Modifier.weight(1f))
+                                GlassPillButton(
+                                    text = if (i == current.stepIndex) "我要提问" else "提问这一步",
+                                    onClick = { onAskStep(i) }
+                                )
+                            }
+                            // 0.4.39：延伸卡片就地展开（缘由 / 其他解法对比 / 易错点），像便利贴贴在步骤旁
+                            if (extendOpen) {
+                                Spacer(Modifier.height(5.dp))
+                                Column(
+                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                        .background(p.codeFill)
+                                        .border(1.dp, p.accent.copy(alpha = 0.28f), RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 9.dp, vertical = 7.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text("延伸卡片", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.accent)
+                                    if (s.keyPoint.isNotBlank()) {
+                                        Text("这一步为什么这样做：${MathPretty.pretty(s.keyPoint)}", fontSize = 11.5.sp, lineHeight = 18.sp, color = p.text)
+                                    }
+                                    val caution = lesson.problem.approaches.firstOrNull()?.caution.orEmpty()
+                                        .ifBlank { lesson.problem.keyMethod }
+                                    if (caution.isNotBlank()) {
+                                        Text("易错点提醒：${MathPretty.pretty(caution)}", fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted)
+                                    }
+                                    val others = lesson.problem.approaches.drop(1)
+                                    if (others.isNotEmpty()) {
+                                        Text("其他解法对比", fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold, color = p.accent)
+                                        others.forEach { alt ->
+                                            Text(
+                                                "· ${alt.name.ifBlank { "备选解法" }}：${MathPretty.pretty(alt.idea)}",
+                                                fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted
+                                            )
+                                        }
+                                    }
+                                    if (lesson.quickChecks.isNotEmpty()) {
+                                        val q = lesson.quickChecks.getOrNull(i % lesson.quickChecks.size)
+                                        if (q != null && q.explanation.isNotBlank()) {
+                                            Text("相关小测解析：${q.explanation}", fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -478,10 +665,32 @@ internal fun LecturePlayer(
             }
             Spacer(Modifier.height(11.dp))
             if (!everPlayed) {
-                GlassPrimaryButton(
-                    text = "开始授课", onClick = { everPlayed = true; playing = true },
-                    modifier = Modifier.fillMaxWidth().height(46.dp)
-                )
+                if (preparing) {
+                    LecturePreparingIndicator()
+                } else {
+                    // 0.4.38：先想一想——必须先在提问区思考/作答，才允许进入正式推导
+                    LectureWarmupGate(
+                        warmups = warmups,
+                        answers = warmupAnswers,
+                        notes = warmupNotes,
+                        onSelect = onAnswerWarmup,
+                        onNote = onAnswerWarmupNote
+                    )
+                    if (warmups.isNotEmpty()) Spacer(Modifier.height(10.dp))
+                    GlassPrimaryButton(
+                        text = if (warmupDone) "开始授课 · 分步板书" else "先完成上面的思考",
+                        onClick = { if (warmupDone) preparing = true },
+                        enabled = warmupDone,
+                        modifier = Modifier.fillMaxWidth().height(46.dp)
+                    )
+                    if (!warmupDone) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "先在上方作答或写下想法，再进入「正式推导准备中」的分步讲解。",
+                            fontSize = 10.5.sp, lineHeight = 17.sp, color = p.muted
+                        )
+                    }
+                }
             } else {
                 // 0.4.27：倍速选择（0.75–3.0），点一下循环切换并立即生效
                 Row(
@@ -497,6 +706,33 @@ internal fun LecturePlayer(
                             active = kotlin.math.abs(speed - s) < 0.001f
                         )
                     }
+                    Spacer(Modifier.width(8.dp))
+                    // 0.4.38：全局控制「回看」——跳回第一步重新播放
+                    GlassPillButton(text = "回看", onClick = { jumpToStep(0) })
+                    Spacer(Modifier.width(8.dp))
+                    // 0.4.39：手写批注开关与清除
+                    GlassPillButton(
+                        text = if (annotateOn) "退出批注" else "手写批注",
+                        onClick = { annotateOn = !annotateOn },
+                        active = annotateOn
+                    )
+                    if (strokes.isNotEmpty() || currentStroke.isNotEmpty()) {
+                        Spacer(Modifier.width(6.dp))
+                        GlassPillButton(
+                            text = "清除批注",
+                            onClick = {
+                                strokes.clear()
+                                currentStroke.clear()
+                            }
+                        )
+                    }
+                }
+                if (annotateOn) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "手写批注已开启：直接在画面上拖动书写/标记，退出批注后恢复正常滑动。",
+                        fontSize = 10.5.sp, lineHeight = 17.sp, color = p.accent
+                    )
                 }
                 Spacer(Modifier.height(7.dp))
                 Row(
@@ -609,13 +845,33 @@ private fun LecturePlayerStage(
     }
 }
 
-/** 进度条：独立读取 progress，避免每帧重组整个播放器。 */
+/** 进度条：独立读取 progress，避免每帧重组整个播放器；0.4.39 支持点按/拖动回放定位。 */
 @Composable
-private fun LecturePlayerProgress(progressState: State<Float>, index: Int, total: Int) {
+private fun LecturePlayerProgress(
+    progressState: State<Float>,
+    index: Int,
+    total: Int,
+    onSeek: (Float) -> Unit = {}
+) {
     val p = rememberGlassPalette()
     val overall = ((index + progressState.value) / total.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-    Box(Modifier.fillMaxWidth().height(3.dp).clip(RoundedCornerShape(50)).background(p.chipFill)) {
-        Box(Modifier.fillMaxWidth(overall.coerceIn(0.01f, 1f)).height(3.dp).background(p.accent))
+    Box(
+        Modifier.fillMaxWidth().height(18.dp)
+            .pointerInput(total) {
+                detectTapGestures { off ->
+                    onSeek((off.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
+                }
+            }
+            .pointerInput(total) {
+                detectHorizontalDragGestures { change, _ ->
+                    onSeek((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f))
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Box(Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(50)).background(p.chipFill)) {
+            Box(Modifier.fillMaxWidth(overall.coerceIn(0.01f, 1f)).height(4.dp).background(p.accent))
+        }
     }
 }
 
@@ -676,6 +932,32 @@ private fun BlinkingCaret() {
         label = "caretAlpha"
     )
     Text("▍", fontSize = 14.sp, lineHeight = 23.sp, color = p.accent.copy(alpha = caretAlpha))
+}
+
+/** 0.4.38：完成「先想一想」后的「正式推导准备中…」过渡动画。 */
+@Composable
+private fun LecturePreparingIndicator() {
+    val p = rememberGlassPalette()
+    val transition = rememberInfiniteTransition(label = "preparing")
+    val alpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 700), repeatMode = RepeatMode.Reverse),
+        label = "preparingAlpha"
+    )
+    Row(
+        Modifier.fillMaxWidth().height(46.dp).clip(RoundedCornerShape(14.dp))
+            .background(p.accent.copy(alpha = 0.14f)),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            "正式推导准备中…",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = p.accent.copy(alpha = alpha)
+        )
+    }
 }
 
 /** 0.4.30：等待下一段分镜时的「正在整理思路…」轻量动效，降低等待焦虑。 */

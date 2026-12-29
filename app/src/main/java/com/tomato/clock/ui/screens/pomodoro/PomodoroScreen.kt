@@ -301,7 +301,10 @@ fun PomodoroScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedButton(
                         shape = InkButtonShape,
-                        onClick = { vm.giveUp() },
+                        onClick = {
+                            // 0.4.37：专注 → 提前结束（满 1 分钟计入，不足 1 分钟不计）；休息 → 退出休息/循环
+                            if (state.phase == PomodoroPhase.FOCUS) vm.finishFocusEarly() else vm.giveUp()
+                        },
                         enabled = state.phase != PomodoroPhase.IDLE,
                         modifier = Modifier.weight(1f).height(44.dp)
                     ) { Text(if (state.phase == PomodoroPhase.BREAK && state.cycleTotal > 1) "退出循环" else "提前结束", fontSize = 14.sp) }

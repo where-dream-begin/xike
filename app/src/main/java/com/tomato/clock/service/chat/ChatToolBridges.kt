@@ -23,6 +23,7 @@ import com.tomato.clock.domain.chat.tools.WidgetRefresher
 import com.tomato.clock.domain.chat.tools.DeviceStatus
 import com.tomato.clock.domain.chat.tools.DeviceStatusProvider
 import com.tomato.clock.domain.chat.tools.FocusStarter
+import com.tomato.clock.domain.chat.tools.PomodoroController
 import com.tomato.clock.domain.chat.tools.HealthFacts
 import com.tomato.clock.domain.chat.tools.HealthFactsProvider
 import com.tomato.clock.service.focus.FocusForegroundService
@@ -264,6 +265,78 @@ class AndroidFocusStarter(
         }.getOrElse {
             "计时已记录，但前台通知启动失败（${it.message ?: "未知错误"}），请手动打开专注页。"
         }
+    }
+}
+
+/** 0.4.37：开始/停止待办与学习——优先驱动 Activity 共享的 PomodoroViewModel（状态机/前台通知/统计全部一致），无 VM 时退回仓储。 */
+class AndroidPomodoroController(
+    private val todoRepository: com.tomato.clock.data.repository.TodoRepository,
+    private val pomodoroRepository: PomodoroRepository,
+    private val focusStarter: FocusStarter,
+    private val pomodoroVm: () -> com.tomato.clock.domain.pomodoro.PomodoroViewModel?
+) : PomodoroController {
+
+    override suspend fun startTodo(todoId: Long, minutes: Int?): String {
+        val todo = todoRepository.get(todoId) ?: return "待办不存在（#$todoId）"
+        if (todo.status == 2 || todo.status == 3 || todo.status == 4) {
+            return "「${todo.title}」已结束，无法开始专注。"
+        }
+        val vm = pomodoroVm()
+        val overrideMinutes = minutes?.coerceIn(1, 480)
+        val planned = overrideMinutes ?: todo.estimatedMinutes.coerceAtLeast(1)
+        if (vm != null) {
+            if (vm.uiState.value.phase != com.tomato.clock.domain.pomodoro.PomodoroPhase.IDLE) {
+                return "已有专注或休息在运行中，请先停止当前番茄钟再开始新的。"
+            }
+            vm.startFocus(todoId = todo.id, focusMinutesOverride = overrideMinutes)
+            return "已开始待办「${todo.title}」的番茄专注（计划 $planned 分钟），可在专注页查看倒计时。"
+        }
+        return focusStarter.start(planned, todo.title)
+    }
+
+    override suspend fun startStudy(minutes: Int?, title: String): String {
+        val overrideMinutes = minutes?.coerceIn(1, 480)
+        val planned = overrideMinutes ?: 25
+        val vm = pomodoroVm()
+        if (vm != null) {
+            if (vm.uiState.value.phase != com.tomato.clock.domain.pomodoro.PomodoroPhase.IDLE) {
+                return "已有专注或休息在运行中，请先停止当前番茄钟再开始新的。"
+            }
+            val before = vm.uiState.value
+            vm.startFocus(todoId = null, focusMinutesOverride = overrideMinutes)
+            return "已开始学习专注（计划 $planned 分钟）" + (title.takeIf { it.isNotBlank() }?.let { "：$it" } ?: "") + "，可在专注页查看倒计时。"
+        }
+        return focusStarter.start(planned, title.ifBlank { "学习专注" })
+    }
+
+    override suspend fun stop(): String {
+        val vm = pomodoroVm()
+        if (vm != null) {
+            val st = vm.uiState.value
+            return when (st.phase) {
+                com.tomato.clock.domain.pomodoro.PomodoroPhase.IDLE -> "当前没有进行中的专注。"
+                com.tomato.clock.domain.pomodoro.PomodoroPhase.FOCUS -> {
+                    val elapsedMs = (System.currentTimeMillis() - st.phaseStartAt).coerceAtLeast(0L)
+                    val counted = com.tomato.clock.domain.pomodoro.PomodoroFinishRules.countsAsFocus(elapsedMs)
+                    vm.finishFocusEarly()
+                    if (counted) {
+                        "已提前结束本次专注，计入 ${(elapsedMs / 60_000L).coerceAtLeast(1)} 分钟。"
+                    } else {
+                        "已结束本次专注（不足 1 分钟，不计入计时与统计）。"
+                    }
+                }
+                com.tomato.clock.domain.pomodoro.PomodoroPhase.BREAK -> {
+                    vm.giveUp()
+                    "已结束休息。"
+                }
+            }
+        }
+        val ongoing = pomodoroRepository.getOngoing() ?: return "当前没有进行中的专注。"
+        val elapsedMs = (System.currentTimeMillis() - ongoing.startedAt).coerceAtLeast(0L)
+        val counted = com.tomato.clock.domain.pomodoro.PomodoroFinishRules.countsAsFocus(elapsedMs)
+        if (counted) pomodoroRepository.finish(ongoing.id, System.currentTimeMillis(), completed = true)
+        else pomodoroRepository.discard(ongoing.id)
+        return if (counted) "已提前结束本次专注，计入 ${(elapsedMs / 60_000L).coerceAtLeast(1)} 分钟。" else "已结束本次专注（不足 1 分钟，不计入计时与统计）。"
     }
 }
 

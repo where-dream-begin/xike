@@ -554,7 +554,9 @@ class LecturePipeline(
                     demo = false,
                     scene = LectureSceneJson.parseScene(plan["scene"] as? JsonObject),
                     quickChecks = parseQuickChecks(plan.array("quickChecks")),
-                    variant = parseVariant(plan["variant"] as? JsonObject)
+                    variant = parseVariant(plan["variant"] as? JsonObject),
+                    warmups = parseWarmups(plan.array("warmups")),
+                    teachBack = parseTeachBack(plan["teachBack"] as? JsonObject)
                 )
                 cp.outline = outline
                 cp.remainingTitles = outline.drop(partial.steps.size).map { it.title }
@@ -1182,9 +1184,11 @@ class LecturePipeline(
             appendLine("19. 所有数学内容必须正确：计算要复算，结论要与参考答案一致；若发现参考答案有误，按正确推导讲解。")
             appendLine("20. quickChecks：随堂小测，给 1–2 道低难度单选题（检测是否跟上，不考偏题怪题），每题 4 个选项、answerIndex 从 0 开始、explanation 一句话说明。题目要基于本课关键步骤。没有把握可给空数组。")
             appendLine("21. variant：讲完后的同类变式题，只改数字或换一个问法，难度与原题相当；给 question（完整题目）、answer（最终答案）、hint（一句话思路提示，不直接给答案）、explanation（简要解析）。")
+            appendLine("22. warmups：正式讲解前的「先想一想」启发式提问，给 1–2 道（优先 2 道），不要直接泄露答案或完整推导。每题：question 引导性问题（如「2x 表示什么？」「怎样抵消左边的 3？」）、options 3–4 个选项、answerIndex 正确答案下标（从 0 开始）、hint 一句话思考方向、reference 一句话参考思路。没有把握可给空数组。")
+            appendLine("23. teachBack：课后「换我来讲」脚手架。startLine 是 AI 写给学生的初始步骤（如「2x = 8」），steps 是学生需要自己补全的 3–5 个关键步骤（每项一句话要点，如「两边同时减 3」「两边同时除以 2」「代入检验」），closing 是最终结论。")
             appendLine()
             appendLine("【输出格式】只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要解释文字，不要调用任何工具：")
-            appendLine("""{"title":"微课标题","scene":{"dim":2,"points":[],"lines":[]},"outline":[{"title":"步骤标题","seconds":20}],"steps":[{"title":"...","narration":"...","board":"...","formula":"...","estimatedSeconds":20,"keyPoint":"...","cues":[{"say":"...","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}],"quickChecks":[{"question":"...","options":["A","B","C","D"],"answerIndex":0,"explanation":"..."}],"variant":{"question":"...","answer":"...","hint":"...","explanation":"..."}}""")
+            appendLine("""{"title":"微课标题","scene":{"dim":2,"points":[],"lines":[]},"outline":[{"title":"步骤标题","seconds":20}],"steps":[{"title":"...","narration":"...","board":"...","formula":"...","estimatedSeconds":20,"keyPoint":"...","cues":[{"say":"...","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}],"quickChecks":[{"question":"...","options":["A","B","C","D"],"answerIndex":0,"explanation":"..."}],"variant":{"question":"...","answer":"...","hint":"...","explanation":"..."},"warmups":[{"question":"...","options":["A","B","C"],"answerIndex":0,"hint":"...","reference":"..."}],"teachBack":{"startLine":"2x = 8","steps":["两边同时减 3","两边同时除以 2","代入检验"],"closing":"x = 4"}}""")
         }
     }
 
@@ -1329,6 +1333,44 @@ class LecturePipeline(
         }.getOrNull()
     }
 
+    /** 0.4.38：解析「先想一想」提问（缺字段/选项不足按无选项处理，不影响整课）。 */
+    private fun parseWarmups(raw: List<JsonObject>): List<LectureWarmup> {
+        val out = ArrayList<LectureWarmup>()
+        for (item in raw.take(3)) {
+            val question = runCatching { item.str("question") }.getOrNull().orEmpty().trim()
+            if (question.isBlank()) continue
+            val options = runCatching {
+                item.array("options").map { it.toString().trim('"') }.filter { s -> s.isNotBlank() }
+            }.getOrNull().orEmpty()
+            val answerIndex = if (options.size >= 2) {
+                (runCatching { item.intValue("answerIndex") }.getOrNull() ?: 0).coerceIn(0, options.lastIndex)
+            } else 0
+            out += LectureWarmup(
+                question = question,
+                options = if (options.size >= 2) options else emptyList(),
+                answerIndex = answerIndex,
+                hint = runCatching { item.str("hint") }.getOrNull().orEmpty().trim(),
+                reference = runCatching { item.str("reference") }.getOrNull().orEmpty().trim()
+            )
+        }
+        return out
+    }
+
+    /** 0.4.38：解析「换我来讲」脚手架。 */
+    private fun parseTeachBack(raw: JsonObject?): LectureTeachBack? {
+        if (raw == null) return null
+        return runCatching {
+            val start = raw.str("startLine").trim()
+            val steps = raw.strList("steps").map { it.trim() }.filter { it.isNotEmpty() }.take(6)
+            if (start.isBlank() && steps.isEmpty()) return@runCatching null
+            LectureTeachBack(
+                startLine = start,
+                steps = steps,
+                closing = raw.str("closing").trim()
+            )
+        }.getOrNull()
+    }
+
     /** 0.4.36：解析 1–3 个解法思路；空名/空思路的丢弃。 */
     private fun parseApproaches(raw: List<JsonObject>): List<LectureApproach> {
         val out = ArrayList<LectureApproach>()
@@ -1437,6 +1479,89 @@ class LecturePipeline(
         }
     }
 
+
+    /**
+     * 0.4.38：「换我来讲」——AI 老师校验学生补全的一步是否到位。
+     * 返回 {ok: 是否通过, reply: 给学生的即时反馈}；通过后学生继续下一步。
+     */
+    suspend fun evaluateTeachBackStep(
+        lesson: LectureLesson,
+        scaffold: LectureTeachBack,
+        stepIndex: Int,
+        accepted: List<String>,
+        studentInput: String,
+        model: com.tomato.clock.ai.AiModelSelection? = null
+    ): Result<TeachBackVerdict> {
+        val expected = scaffold.steps.getOrNull(stepIndex).orEmpty()
+        val prompt = buildString {
+            appendLine("你是一位善于启发的学科老师，正在让学生「换我来讲」这道题。你只给了起点，学生需要自己补全后面的关键步骤。")
+            appendLine("【题目】" + lesson.problem.normalizedText.take(1200))
+            appendLine("【起点】" + scaffold.startLine.take(200))
+            appendLine("【完整参考步骤】" + scaffold.steps.joinToString(" → ").take(800))
+            appendLine("【学生已完成】" + if (accepted.isEmpty()) "（无）" else accepted.joinToString("；").take(600))
+            appendLine("【当前应补全的步骤 ${stepIndex + 1}】" + expected.take(200))
+            appendLine("【学生写下的这一步】" + studentInput.take(500))
+            appendLine("【判断要求】")
+            appendLine("1. 如果学生这一步抓住了关键操作/依据（不要求和标准答案字面一致，意思对即可），ok 为 true，reply 给一句肯定 + 一句补充。")
+            appendLine("2. 如果明显缺关键操作或理解偏差，ok 为 false，reply 用启发式追问指出问题，不要直接给出完整答案（最多提示方向）。")
+            appendLine("3. 只输出合法 JSON：{\"ok\":true,\"reply\":\"...\"}")
+        }
+        val request = ChatRequest(
+            messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
+            jsonMode = true,
+            temperature = 0.3,
+            maxTokens = 700,
+            profile = AiTaskProfile.FAST
+        )
+        return when (val out = requestJson(request, "换我来讲判定失败", 30_000L, model)) {
+            is JsonOutcome.Ok -> {
+                val ok = runCatching { out.obj.str("ok").lowercase() == "true" || out.obj.toString().contains("\"ok\":true") }
+                    .getOrDefault(false)
+                val reply = runCatching { out.obj.str("reply") }.getOrNull().orEmpty().trim()
+                Result.success(TeachBackVerdict(ok = ok, reply = reply.ifBlank { if (ok) "这一步说得对，继续下一步。" else "再想一想：这一步的依据是什么？" }))
+            }
+            is JsonOutcome.Err -> Result.failure(IllegalStateException(out.message))
+        }
+    }
+
+    /**
+     * 0.4.38：「换我来讲」——学生补全所有关键步骤后，生成一份以学生口吻为主的个人讲解作品。
+     * 返回分段段落列表，便于 UI 逐段「改这一步」精修。
+     */
+    suspend fun composeTeachBackWork(
+        lesson: LectureLesson,
+        scaffold: LectureTeachBack,
+        accepted: List<String>,
+        model: com.tomato.clock.ai.AiModelSelection? = null
+    ): Result<List<String>> {
+        val prompt = buildString {
+            appendLine("你是写作助手。请根据学生自己补全的步骤，整理出一份「以学生第一人称口吻」的讲解作品。")
+            appendLine("【题目】" + lesson.problem.normalizedText.take(1200))
+            appendLine("【起点】" + scaffold.startLine.take(200))
+            appendLine("【学生补全的步骤】")
+            accepted.forEachIndexed { i, s -> appendLine("${i + 1}. $s") }
+            appendLine("【要求】")
+            appendLine("1. 保留学生的思路与用词，不要改成老师讲课口吻；可以润色衔接，但不要新增学生没写过的关键结论。")
+            appendLine("2. 分成 3–6 段，适合逐段精修：每段 1–3 句，第一段点题，最后一段给结论。")
+            appendLine("3. 只输出合法 JSON：{\"paragraphs\":[\"...\",\"...\"]}")
+        }
+        val request = ChatRequest(
+            messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
+            jsonMode = true,
+            temperature = 0.5,
+            maxTokens = 1200,
+            profile = AiTaskProfile.FAST
+        )
+        return when (val out = requestJson(request, "生成我的讲解失败", 35_000L, model)) {
+            is JsonOutcome.Ok -> {
+                val paragraphs = runCatching { out.obj.strList("paragraphs").map { it.trim() }.filter { it.isNotEmpty() } }
+                    .getOrNull().orEmpty()
+                if (paragraphs.isEmpty()) Result.failure(IllegalStateException("AI 没有返回有效的讲解段落"))
+                else Result.success(paragraphs.take(8))
+            }
+            is JsonOutcome.Err -> Result.failure(IllegalStateException(out.message))
+        }
+    }
 
     private fun parseOutline(arr: List<JsonObject>): List<LectureOutlineItem> =
         arr.mapNotNull { item ->

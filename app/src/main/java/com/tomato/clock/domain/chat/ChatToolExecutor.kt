@@ -54,6 +54,8 @@ class ChatToolExecutor(
     private val widgetRefresher: WidgetRefresher? = null,
     /** 0.4.4：read_document 分段读当前可见空间里的资料；null 时工具返回未接入提示 */
     private val workspaceRepository: WorkspaceRepository? = null,
+    /** 0.4.37：开始/停止待办与学习工具 */
+    private val pomodoroController: com.tomato.clock.domain.chat.tools.PomodoroController? = null,
     private val now: () -> Long
 ) {
 
@@ -78,6 +80,10 @@ class ChatToolExecutor(
             ChatTools.CREATE_EVENT -> createEvent(call)
             ChatTools.SET_ALARM -> setAlarm(call)
             ChatTools.START_TIMER -> startTimer(call)
+            ChatTools.START_TODO -> startTodo(call, scopeType, scopeId)
+            ChatTools.STOP_TODO -> stopPomodoro(call, "待办")
+            ChatTools.START_STUDY -> startStudy(call)
+            ChatTools.STOP_STUDY -> stopPomodoro(call, "学习")
             ChatTools.WRITE_NOTE -> writeNote(call)
             ChatTools.READ_NOTE -> readNote(call)
             // —— 0.2.11 记忆类 ——
@@ -358,6 +364,39 @@ class ChatToolExecutor(
             ChatToolResult(call, true, starter.start(minutes, call.str("title")))
         } catch (e: Exception) {
             ChatToolResult(call, false, "启动计时失败：${e.message ?: "未知错误"}")
+        }
+    }
+
+    /** 0.4.37：开始某条待办的番茄专注（绑定待办；进行中由应用内状态机驱动） */
+    private suspend fun startTodo(call: ChatToolCall, scopeType: Int, scopeId: Long): ChatToolResult {
+        val controller = pomodoroController ?: return ChatToolResult(call, false, "番茄钟控制未接入")
+        val todo = resolve(call, scopeType, scopeId)
+            ?: return ChatToolResult(call, false, "没找到要开始的待办；请先用 list_todos 确认 id")
+        return try {
+            val msg = controller.startTodo(todo.id, call.int("minutes"))
+            ChatToolResult(call, true, msg)
+        } catch (e: Exception) {
+            ChatToolResult(call, false, "开始待办专注失败：${e.message ?: "未知错误"}")
+        }
+    }
+
+    /** 0.4.37：开始自由学习专注（不绑定待办） */
+    private suspend fun startStudy(call: ChatToolCall): ChatToolResult {
+        val controller = pomodoroController ?: return ChatToolResult(call, false, "番茄钟控制未接入")
+        return try {
+            ChatToolResult(call, true, controller.startStudy(call.int("minutes"), call.str("title")))
+        } catch (e: Exception) {
+            ChatToolResult(call, false, "开始学习失败：${e.message ?: "未知错误"}")
+        }
+    }
+
+    /** 0.4.37：停止当前专注/学习（提前结束，不足 1 分钟不计入统计） */
+    private suspend fun stopPomodoro(call: ChatToolCall, label: String): ChatToolResult {
+        val controller = pomodoroController ?: return ChatToolResult(call, false, "番茄钟控制未接入")
+        return try {
+            ChatToolResult(call, true, controller.stop())
+        } catch (e: Exception) {
+            ChatToolResult(call, false, "停止${label}失败：${e.message ?: "未知错误"}")
         }
     }
 

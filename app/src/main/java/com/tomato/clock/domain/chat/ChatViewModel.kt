@@ -122,6 +122,8 @@ class ChatViewModel(
     private val noteStore: NoteStore? = null,
     private val memoryRepository: AiMemoryRepository? = null,
     private val focusStarter: FocusStarter? = null,
+    /** 0.4.37：开始/停止待办与学习工具 */
+    private val pomodoroController: com.tomato.clock.domain.chat.tools.PomodoroController? = null,
     private val widgetRefresher: WidgetRefresher? = null,
     /** 0.4.4：read_document 的分段读取数据源 */
     private val workspaceRepository: WorkspaceRepository? = null
@@ -140,6 +142,7 @@ class ChatViewModel(
             memoryRepository = memoryRepository,
             pomodoroRepository = pomodoroRepository,
             focusStarter = focusStarter,
+            pomodoroController = pomodoroController,
             widgetRefresher = widgetRefresher,
             workspaceRepository = workspaceRepository,
             now = now

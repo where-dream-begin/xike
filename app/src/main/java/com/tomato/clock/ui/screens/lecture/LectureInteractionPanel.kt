@@ -60,13 +60,16 @@ fun LectureInteractionPanel(
     onRequestVariant: () -> Unit,
     onToggleVariant: () -> Unit,
     onClearError: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** 0.4.38：从某一步板书的「我要提问」就地进入，面板锁定该步骤 */
+    askStep: Int? = null,
+    onClearAskStep: () -> Unit = {}
 ) {
     val p = rememberGlassPalette()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lesson = state.lesson ?: return
-    val stepIdx = currentStep.coerceIn(0, (steps.size - 1).coerceAtLeast(0))
+    val stepIdx = (askStep ?: currentStep).coerceIn(0, (steps.size - 1).coerceAtLeast(0))
     val stepTitle = steps.getOrNull(stepIdx)?.title.orEmpty()
     var draft by remember(stepIdx) { mutableStateOf("") }
     var savedNote by remember(lesson.createdAt) { mutableStateOf<String?>(null) }
@@ -94,8 +97,20 @@ fun LectureInteractionPanel(
                 Text("互动讲题", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = p.text)
                 Spacer(Modifier.width(8.dp))
                 GlassBadge("第 ${stepIdx + 1} 步", InkToneKind.Accent)
+                if (askStep != null) {
+                    Spacer(Modifier.width(6.dp))
+                    GlassBadge("就地追问", InkToneKind.Info)
+                }
                 Spacer(Modifier.weight(1f))
-                if (stepTitle.isNotBlank()) {
+                if (askStep != null) {
+                    Text(
+                        "返回当前步骤",
+                        fontSize = 10.5.sp,
+                        color = p.accent,
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onClearAskStep).padding(4.dp)
+                    )
+                } else if (stepTitle.isNotBlank()) {
                     Text(stepTitle.take(12), fontSize = 10.5.sp, color = p.muted)
                 }
             }
@@ -198,11 +213,19 @@ fun LectureInteractionPanel(
                         }
                         if (chosen != null) {
                             val ok = chosen == q.answerIndex
-                            Text(
-                                (if (ok) "答对了！" else "正确答案是 " + ('A' + q.answerIndex) + "。") +
-                                    q.explanation.let { if (it.isNotBlank()) " 解析：$it" else "" },
-                                fontSize = 11.5.sp, lineHeight = 18.sp, color = p.accent
-                            )
+                            if (ok) {
+                                Text(
+                                    "答对了！" + q.explanation.let { if (it.isNotBlank()) " 解析：$it" else "" },
+                                    fontSize = 11.5.sp, lineHeight = 18.sp, color = p.accent
+                                )
+                            } else {
+                                // 0.4.38：错答留存 + 原地订正——错选划掉留在板书原位，旁边写出正确项与解析
+                                LectureCorrectionBoard(
+                                    wrong = q.options.getOrNull(chosen).orEmpty(),
+                                    right = q.options.getOrNull(q.answerIndex).orEmpty(),
+                                    explanation = q.explanation.let { if (it.isNotBlank()) "解析：$it" else "" }
+                                )
+                            }
                         }
                     }
                 }

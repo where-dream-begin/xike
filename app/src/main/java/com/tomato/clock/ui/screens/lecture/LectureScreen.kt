@@ -82,6 +82,8 @@ import com.tomato.clock.domain.lecture.LectureProblem
 import com.tomato.clock.domain.lecture.LectureSource
 import com.tomato.clock.domain.lecture.LectureStage
 import com.tomato.clock.domain.lecture.LectureStageStatus
+import com.tomato.clock.domain.lecture.LectureWarmupRules
+import com.tomato.clock.domain.lecture.MathPretty
 import com.tomato.clock.domain.lecture.PerspectiveCorners
 import com.tomato.clock.domain.lecture.LectureStep
 import com.tomato.clock.domain.strict.StrictExternalFlow
@@ -379,7 +381,16 @@ fun LectureScreen(
                                 onAnswerQuiz = { q, opt -> vm.answerQuiz(q, opt) },
                                 onRequestVariant = { vm.requestVariant() },
                                 onToggleVariant = { vm.toggleVariantAnswer() },
-                                onClearTutorError = { vm.clearTutorError() }
+                                onClearTutorError = { vm.clearTutorError() },
+                                onAnswerWarmup = { i, o -> vm.answerWarmup(i, o) },
+                                onAnswerWarmupNote = { i, n -> vm.answerWarmupNote(i, n) },
+                                onOpenTeachBack = { vm.openTeachBack() },
+                                onCloseTeachBack = { vm.closeTeachBack() },
+                                onSubmitTeachBackStep = { vm.submitTeachBackStep(it) },
+                                onGenerateTeachBackWork = { vm.generateTeachBackWork() },
+                                onBeginEditParagraph = { vm.beginEditParagraph(it) },
+                                onCancelEditParagraph = { vm.cancelEditParagraph() },
+                                onSaveParagraph = { i, t -> vm.saveParagraph(i, t) }
                             )
                         }
                     } else {
@@ -1006,11 +1017,28 @@ private fun LectureResultPage(
     onAnswerQuiz: (Int, Int) -> Unit,
     onRequestVariant: () -> Unit,
     onToggleVariant: () -> Unit,
-    onClearTutorError: () -> Unit
+    onClearTutorError: () -> Unit,
+    onAnswerWarmup: (Int, Int) -> Unit,
+    onAnswerWarmupNote: (Int, String) -> Unit,
+    onOpenTeachBack: () -> Unit,
+    onCloseTeachBack: () -> Unit,
+    onSubmitTeachBackStep: (String) -> Unit,
+    onGenerateTeachBackWork: () -> Unit,
+    onBeginEditParagraph: (Int) -> Unit,
+    onCancelEditParagraph: () -> Unit,
+    onSaveParagraph: (Int, String) -> Unit
 ) {
     var currentStep by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    var askStepTarget by remember(lesson.createdAt) { mutableStateOf<Int?>(null) }
+    val warmups = remember(lesson.createdAt, lesson.warmups, lesson.quickChecks) {
+        LectureWarmupRules.resolve(lesson)
+    }
+    // 0.4.39 三区固定布局：顶部固定「原题锚点」，中部滚动主舞台与互动卡片，播放器底部为全局控制条
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).padding(top = 4.dp)) {
+        ProblemAnchorBar(problem = lesson.problem, p = p)
+        Spacer(Modifier.height(8.dp))
     Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 30.dp),
+        modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 30.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         StageRail(state, LecturePhase.READY)
@@ -1040,7 +1068,18 @@ private fun LectureResultPage(
         LecturePlayer(
             lesson = lesson,
             moreComing = !lesson.demo && !state.generationComplete && state.continuationError == null,
-            onStepChange = { currentStep = it }
+            onStepChange = { currentStep = it },
+            warmups = warmups,
+            warmupAnswers = state.warmupAnswers,
+            warmupNotes = state.warmupNotes,
+            onAnswerWarmup = onAnswerWarmup,
+            onAnswerWarmupNote = onAnswerWarmupNote,
+            tutorTurns = state.tutorTurns,
+            onAskStep = { i ->
+                askStepTarget = i
+                currentStep = i
+            },
+            askStep = askStepTarget
         )
         LectureInteractionPanel(
             state = state,
@@ -1051,9 +1090,47 @@ private fun LectureResultPage(
             onAnswerQuiz = onAnswerQuiz,
             onRequestVariant = onRequestVariant,
             onToggleVariant = onToggleVariant,
-            onClearError = onClearTutorError
+            onClearError = onClearTutorError,
+            askStep = askStepTarget,
+            onClearAskStep = { askStepTarget = null }
+        )
+        LectureInsightPanel(lesson = lesson, state = state)
+        LectureTeachBackCard(
+            state = state.teachBack,
+            onOpen = onOpenTeachBack,
+            onClose = onCloseTeachBack,
+            onSubmitStep = onSubmitTeachBackStep,
+            onGenerateWork = onGenerateTeachBackWork,
+            onBeginEdit = onBeginEditParagraph,
+            onCancelEdit = onCancelEditParagraph,
+            onSaveParagraph = onSaveParagraph
         )
         Text("AI 讲题是学习辅助：建议跟着每一步自己再推一遍，尤其注意易错点。", fontSize = 10.5.sp, lineHeight = 17.sp, color = p.muted, modifier = Modifier.padding(horizontal = 4.dp))
+    }
+    }
+}
+
+/** 0.4.39：固定在顶部的原题锚点，始终告诉学生「我在讲哪道题」。 */
+@Composable
+private fun ProblemAnchorBar(problem: LectureProblem, p: GlassPalette) {
+    Row(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+            .background(p.accent.copy(alpha = 0.10f))
+            .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        GlassBadge("原题", InkToneKind.Accent)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            MathPretty.pretty(problem.normalizedText.replace(Regex("\\s+"), " ")),
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+            color = p.text,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 

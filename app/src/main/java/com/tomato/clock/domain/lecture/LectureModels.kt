@@ -148,7 +148,11 @@ data class LectureLesson(
     /** 0.4.33：随堂小测（讲到中途抽 1 题检验参与感） */
     val quickChecks: List<LectureQuickCheck> = emptyList(),
     /** 0.4.33：讲完后的同类变式题 */
-    val variant: LectureVariant? = null
+    val variant: LectureVariant? = null,
+    /** 0.4.38：正式授课前的「先想一想」启发式提问 */
+    val warmups: List<LectureWarmup> = emptyList(),
+    /** 0.4.38：课后「换我来讲」角色互换脚手架 */
+    val teachBack: LectureTeachBack? = null
 ) {
     /** 播放器预计总秒数（每步钳制到 4–90s） */
     val totalSeconds: Int get() = steps.sumOf { it.estimatedSeconds.coerceIn(4, 90) }

@@ -47,6 +47,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.tomato.clock.di.appContainer
 import com.tomato.clock.service.health.HealthConnectGateway
+import com.tomato.clock.service.health.KeepAliveChecker
+import com.tomato.clock.service.health.VendorDetector
 import com.tomato.clock.ui.components.GlassHairline
 import com.tomato.clock.ui.components.GlassPillButton
 import com.tomato.clock.ui.components.GlassSectionHead
@@ -273,6 +275,10 @@ internal fun buildPermissionRows(
         true
     }.getOrDefault(false)
 
+    // 0.4.37：按手机厂商给出差异化的电池/后台保活指引
+    val vendor = VendorDetector.detect()
+    val vendorHint = VendorDetector.backgroundHint(vendor)
+
     return listOf(
         PermRow(
             PermGroup.SYSTEM, "通知权限", "番茄钟到点提醒、每日总结、健康与睡眠通知都靠它；关闭后提醒会静默不响。",
@@ -284,13 +290,16 @@ internal fun buildPermissionRows(
             { openSettings(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM) }
         ),
         PermRow(
-            PermGroup.SYSTEM, "电池优化豁免", "防止系统在后台杀掉习刻，导致提醒、同步与自动记账中断。",
-            batteryGranted, "忽略电池优化",
-            { openSettings(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS) }
+            PermGroup.SYSTEM, "电池优化豁免（${vendor.label}）",
+            "防止系统在后台杀掉习刻，导致提醒、同步与自动记账中断。\n$vendorHint。",
+            batteryGranted, "打开电池/后台设置",
+            { KeepAliveChecker(context).openBatterySettings() }
         ),
         PermRow(
-            PermGroup.SYSTEM, "后台运行（自启动）", "国产 ROM 还需在系统设置里允许自启动与后台运行，否则定时任务可能不执行。",
-            true, "打开应用详情设置", openAppDetails
+            PermGroup.SYSTEM, "后台运行（自启动）",
+            "国产 ROM 还需在系统设置里允许自启动与后台运行，否则定时任务可能不执行。\n$vendorHint。",
+            true, "打开自启动设置",
+            { KeepAliveChecker(context).openAutostartSettings() }
         ),
         PermRow(
             PermGroup.FEATURE, "悬浮窗", "严格模式白名单拦截与专注胶囊悬浮提示需要悬浮窗权限。",

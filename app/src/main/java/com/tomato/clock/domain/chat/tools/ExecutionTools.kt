@@ -37,6 +37,13 @@ interface FocusStarter {
     suspend fun start(minutes: Int, title: String): String
 }
 
+/** 0.4.37：开始/停止待办与学习——直接驱动应用内番茄钟状态机 */
+interface PomodoroController {
+    suspend fun startTodo(todoId: Long, minutes: Int?): String
+    suspend fun startStudy(minutes: Int?, title: String): String
+    suspend fun stop(): String
+}
+
 interface WidgetRefresher {
     /** 主动刷新桌面小组件（待办/当前状态），返回可读回执 */
     suspend fun refresh(): String

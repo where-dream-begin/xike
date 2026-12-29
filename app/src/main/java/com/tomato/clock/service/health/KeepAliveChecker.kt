@@ -112,6 +112,65 @@ object VendorDetector {
         PhoneVendor.OPPO, PhoneVendor.VIVO, PhoneVendor.MEIZU, PhoneVendor.LENOVO -> true
         PhoneVendor.SAMSUNG, PhoneVendor.OTHER -> false
     }
+
+    /** 0.4.37：各厂商电池/省电策略设置页，按优先级排列；跳转时逐个尝试。 */
+    fun batterySettingsComponents(vendor: PhoneVendor): List<String> = when (vendor) {
+        PhoneVendor.XIAOMI -> listOf(
+            "com.miui.powerkeeper/com.miui.powerkeeper.ui.HiddenAppsConfigActivity",
+            "com.miui.powerkeeper/com.miui.powerkeeper.ui.PowerKeeperActivity",
+            "com.miui.securitycenter/com.miui.permcenter.autostart.AutoStartManagementActivity"
+        )
+        PhoneVendor.HUAWEI -> listOf(
+            "com.huawei.systemmanager/com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity",
+            "com.huawei.systemmanager/com.huawei.systemmanager.optimize.process.ProtectActivity"
+        )
+        PhoneVendor.HONOR -> listOf(
+            "com.hihonor.systemmanager/com.hihonor.systemmanager.appcontrol.activity.StartupAppControlActivity",
+            "com.hihonor.systemmanager/com.hihonor.systemmanager.optimize.process.ProtectActivity",
+            "com.huawei.systemmanager/com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"
+        )
+        PhoneVendor.OPPO -> listOf(
+            "com.oplus.safecenter/com.oplus.safecenter.permission.startup.StartupAppListActivity",
+            "com.coloros.safecenter/com.coloros.safecenter.permission.startup.StartupAppListActivity",
+            "com.oplus.battery/com.oplus.powermanager.fuelgaue.PowerUsageModelActivity"
+        )
+        PhoneVendor.VIVO -> listOf(
+            "com.iqoo.secure/com.iqoo.secure.ui.phoneoptimize.BgStartUpManager",
+            "com.vivo.permissionmanager/com.vivo.permissionmanager.activity.BgStartUpManagerActivity"
+        )
+        PhoneVendor.MEIZU -> listOf(
+            "com.meizu.safe/com.meizu.safe.permission.SmartBGActivity"
+        )
+        PhoneVendor.SAMSUNG -> listOf(
+            "com.samsung.android.lool/com.samsung.android.sm.ui.battery.BatteryActivity"
+        )
+        PhoneVendor.LENOVO -> listOf(
+            "com.lenovo.security/com.lenovo.security.onekeycleanup.OneKeyCleanActivity"
+        )
+        PhoneVendor.OTHER -> emptyList()
+    }
+
+    /** 0.4.37：分厂商后台保活指引（电池/省电策略 + 需要单独确认的关键项）。 */
+    fun backgroundHint(vendor: PhoneVendor): String = when (vendor) {
+        PhoneVendor.XIAOMI ->
+            "小米/Redmi：设置 → 应用设置 → 应用管理 → 习刻 → 省电策略选「无限制」，并允许自启动、锁定后台"
+        PhoneVendor.HUAWEI ->
+            "华为：设置 → 电池 → 应用启动管理 → 习刻 → 关闭「自动管理」，手动打开自启动/关联启动/后台活动"
+        PhoneVendor.HONOR ->
+            "荣耀：设置 → 电池 → 应用启动管理 → 习刻 → 关闭「自动管理」，手动允许自启动、关联启动、后台活动"
+        PhoneVendor.OPPO ->
+            "OPPO/一加/Realme：设置 → 电池 → 应用耗电管理 → 习刻 → 允许完全后台行为、允许自启动"
+        PhoneVendor.VIVO ->
+            "vivo/iQOO：设置 → 电池 → 后台耗电管理 → 习刻 → 允许后台高耗电，并在 i管家 中允许自启动"
+        PhoneVendor.MEIZU ->
+            "魅族：设置 → 电池管理 → 习刻 → 允许后台运行，并在手机管家 → 权限管理 → 后台管理中放行"
+        PhoneVendor.SAMSUNG ->
+            "三星：设置 → 电池 → 后台使用限制 → 将「习刻」加入「从不休眠的应用」"
+        PhoneVendor.LENOVO ->
+            "联想/摩托罗拉：设置 → 电池 → 应用省电策略 → 习刻 → 设为「不受限制」"
+        PhoneVendor.OTHER ->
+            "请在系统设置中将「习刻」设为不受后台限制（关闭省电/后台限制）"
+    }
 }
 
 class KeepAliveChecker(
@@ -156,11 +215,18 @@ class KeepAliveChecker(
         val pm = context.getSystemService(PowerManager::class.java)
         val satisfied = runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }
             .getOrDefault(false)
+        val vendor = VendorDetector.detect()
+        val description = buildString {
+            append("检测到手机厂商：").append(vendor.label).append("。\n")
+            append(VendorDetector.backgroundHint(vendor)).append("。\n")
+            if (satisfied) append("系统电池优化白名单已放行。")
+            else append("国产 ROM 杀后台会导致提醒失灵（000 §9.5）。")
+        }
         return KeepAliveItem(
-            id = "battery", title = "电池优化白名单", satisfied = satisfied,
-            description = "国产 ROM 杀后台会导致提醒失灵（000 §9.5）",
+            id = "battery", title = "电池优化白名单（${vendor.label}）", satisfied = satisfied,
+            description = description,
             action = if (satisfied) KeepAliveAction.NONE else KeepAliveAction.OPEN_BATTERY_SETTINGS,
-            actionLabel = "加入白名单"
+            actionLabel = if (vendor == PhoneVendor.OTHER) "加入白名单" else "打开电池/后台设置"
         )
     }
 
@@ -221,6 +287,31 @@ class KeepAliveChecker(
                 if (runCatching { context.startActivity(intent) }.isSuccess) return true
             }
         }
+        val fallback = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(fallback) }.isSuccess
+    }
+
+    /**
+     * 0.4.37：按厂商优先跳转自家电池/后台管理页，失败回退系统电池优化白名单列表，
+     * 最后兜底应用详情页。
+     */
+    fun openBatterySettings(): Boolean {
+        val vendor = VendorDetector.detect()
+        for (comp in VendorDetector.batterySettingsComponents(vendor)) {
+            val intent = Intent().apply {
+                component = ComponentName(comp.substringBefore("/"), comp.substringAfter("/"))
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { intent.resolveActivity(context.packageManager) != null }.getOrDefault(false)) {
+                if (runCatching { context.startActivity(intent) }.isSuccess) return true
+            }
+        }
+        val systemList = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(systemList) }.isSuccess) return true
         val fallback = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
             Uri.parse("package:${context.packageName}")

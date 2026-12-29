@@ -161,6 +161,20 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/accessibility_strict_config" />
         </service>
+
+        <!-- 0.4.47 护眼灰度：监听前台包名，离开习刻进入其他应用时铺全屏半透明护眼遮罩（本应用在前台不铺） -->
+        <service
+            android:name=".service.eyecare.EyeCareAccessibilityService"
+            android:exported="true"
+            android:label="@string/eye_care_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_eye_care_config" />
+        </service>
     </application>
 
     <!-- <queries> 为 manifest 直接子元素（008 §3.1 代码块误置于 application 内，E-016 修正） -->

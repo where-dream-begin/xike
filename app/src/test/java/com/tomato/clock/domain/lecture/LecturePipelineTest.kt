@@ -852,7 +852,8 @@ class LecturePipelineTest {
         assertEquals(LectureStageStatus.FAILED, last.status)
         assertEquals(failure.message, last.note)
         assertTrue(events.none { it is LectureEvent.Normalized || it is LectureEvent.Retrieved })
-        assertEquals(1, ai.allRequestCount)
+        // 0.4.47：schema 校验失败（缺 normalizedText）会带原始输出与错误反馈重试一次
+        assertEquals(2, ai.allRequestCount)
         assertEquals(0, ai.completeRequests.size)
     }
 

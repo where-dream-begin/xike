@@ -33,12 +33,15 @@ class LectureTts(context: Context) {
     @Volatile var onReady: ((Boolean) -> Unit)? = null
     @Volatile var onDone: ((String) -> Unit)? = null
     @Volatile var onError: ((String) -> Unit)? = null
+    @Volatile var onStart: ((String) -> Unit)? = null
 
     init {
         try {
             engine = TextToSpeech(context.applicationContext) { status -> handleInit(status) }
             engine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) = Unit
+                override fun onStart(utteranceId: String?) {
+                    if (utteranceId != null) handler.post { onStart?.invoke(utteranceId) }
+                }
                 override fun onDone(utteranceId: String?) {
                     if (utteranceId != null) handler.post { onDone?.invoke(utteranceId) }
                 }

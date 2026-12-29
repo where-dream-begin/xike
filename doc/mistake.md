@@ -1022,6 +1022,10 @@ easoningTokens；全量单测 515/515 通过。
 | E-190 | 2026-12-29 | 0.4.40 删除动画播放器 | 已解决 | 删除 `LecturePlayer.kt` 后编译失败：`LectureVisuals.kt` 依赖其内部 `easeOutCubic`（3 处 Unresolved reference） | 把缓动函数随画布需求迁到 `LectureVisuals.kt` 末尾（private），画布保持可编译可用 |
 | E-191 | 2026-12-29 | 0.4.40 先想一想文案 | 已解决 | 单测 `warmupResolveUsesLessonWarmupsOrFallsBackToQuickChecks` 失败：兜底提问去掉了「先想一想：」前缀，测试仍断言该前缀 | 断言改为校验「先从哪里入手」，与界面标题「先想一想」不重复 |
 | E-192 | 2026-12-29 | 0.4.40 弹窗按钮重叠 | 已解决 | 学情/提问弹窗里「收起」按钮画在长内容中间且压住文字（竖排 Column 内滚动时按钮位置错位） | 关闭按钮移到弹窗内容顶部右侧并固定，内容在其下滚动 |
+| E-193 | 2026-12-29 | 0.4.44 逐字板书 | 已解决 | `LectureBoard.kt` 的 `delay(...)` 误写 `150f`，编译报 Float/Long 类型不匹配 | 改回 `150L`；Long 字面量统一加 L 后缀 |
+| E-194 | 2026-12-29 | 0.4.47 读题截断 | 已解决 | `LectureReadConfirmTest.truncatedOutputIsRejectedInsteadOfReturningHalfQuestion` 失败：修复器把被 max_tokens 截断的半截 JSON 补全括号后当完整题面接受 | `readWithVisionModel` 先判断 `finish_reason=length`，截断一律走加大上限重试/失败，绝不把修复结果当完整题 |
+| E-195 | 2026-12-29 | 0.4.47 schema 校验重试 | 已解决 | `missingNormalizedTextFailsNormalizeWithSpecificMessage` 仍断言 1 次请求，但新增 schema 失败带错误反馈重试后为 2 次 | 更新测试期望为 2 次（仍无 complete 回退），与新行为一致 |
+| E-196 | 2026-12-29 | 0.4.48 使用时长聚合 | 已解决 | `AndroidAppUsageProvider.buildList` 对 `Map.Entry` 序列用 `filter { pkg -> getLaunchIntentForPackage(pkg) }`，编译报参数类型不匹配（Entry vs String） | 改为解构 `.filter { (pkg, _) -> ... }` |
 
 ## E-190：删除动画播放器后编译失败（已解决）
 - **现象**：删除 `LecturePlayer.kt`、`SceneCanvas.kt` 后 `compileDebugKotlin` 报 `LectureVisuals.kt:71/356/365 Unresolved reference 'easeOutCubic'`。
@@ -1038,3 +1042,25 @@ easoningTokens；全量单测 515/515 通过。
 - **现象**：学情弹窗里「收起」按钮出现在内容中间并压住文字，观感错乱。
 - **原因**：按钮放在可滚动 Column 的末尾，长内容下位置不可控。
 - **解决**：改为弹窗顶部右侧固定「关闭」，内容在其下滚动；提问弹窗同样处理。
+
+## E-193：0.4.44 延时参数误写 Float 导致编译失败（已解决）
+- **现象**：compileDebugKotlin 报 LectureBoard.kt:303 Argument type mismatch: actual type is 'Float', but 'Long' was expected。
+- **原因**：改写逐句播放的 delay(...) 时把 coerceAtLeast(150L) 误写成 150f。
+- **解决**：改回 150L，构建与真机验证通过。
+- **守则**：delay(Long) / coerceAtLeast(Long) 一律用 L 后缀字面量，避免 Float/Long 混用。
+
+## E-194：截断的读题 JSON 被修复器补全后误当完整题面（已解决）
+- **现象**：`LectureReadConfirmTest.truncatedOutputIsRejectedInsteadOfReturningHalfQuestion` 失败：finish_reason=length 的半截 `{"text":"半截题干` 被 `JsonResilience` 自动补引号/括号后解析成功，返回了半截题干。
+- **原因**：`JsonResilience` 为备课/续写场景加入了截断修复，但读题阶段必须拒绝截断结果；`readWithVisionModel` 原先先解析 JSON 再看 finish_reason。
+- **解决**：`readWithVisionModel` 优先判断 `finish_reason=length`，截断直接走「加大 max_tokens 重试 → 仍截断则失败」路径；修复器仅用于输出完整但格式脏的场景。
+- **守则**：截断属于「内容不完整」，不能用格式修复掩盖；修复前先检查 finish_reason。
+
+## E-195：引入 schema 失败反馈重试后单测请求次数断言失效（已解决）
+- **现象**：`missingNormalizedTextFailsNormalizeWithSpecificMessage` 报 `expected:<1> but was:<2>`。
+- **原因**：新增「normalize 返回合法 JSON 但 normalizedText 为空 → 带原始输出与缺字段反馈再试一次」的防线。
+- **解决**：更新测试期望为 2 次（且 complete 回退仍为 0 次），断言失败语义与事件顺序保持不变。
+
+## E-196：UsageStats 聚合链式 filter 把 Map.Entry 当 String 传入（已解决）
+- **现象**：compileDebugKotlin 报 `AndroidAppUsageProvider.kt:49:73 Argument type mismatch: actual type is 'Map.Entry<String, Long>', but 'String' was expected`。
+- **原因**：`durations.entries.asSequence()` 上先 filter 键值对后再 filter 应用启动入口时，lambda 参数仍是 `Map.Entry`，误写成单参数 `pkg`。
+- **解决**：改为解构写法 `.filter { (pkg, _) -> runCatching { pm.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false) }`，编译与看板相关单测通过。

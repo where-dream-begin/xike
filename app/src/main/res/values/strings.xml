@@ -6,4 +6,6 @@
     <!-- 0.4.3 严格模式最高等级 -->
     <string name="strict_guard_service_label">习刻 · 严格守护</string>
     <string name="accessibility_strict_desc">严格模式锁定期间，如果你切到桌面或其他应用，会立刻把你拉回习刻。只读取当前应用的包名，不读取任何界面文字。</string>
+    <string name="eye_care_service_label">习刻 · 护眼灰度守护</string>
+    <string name="accessibility_eye_care_desc">护眼灰度模式开启时，读取当前前台应用的包名：离开习刻进入其他应用时显示护眼遮罩，回到习刻自动隐藏。不读取任何界面文字。</string>
 </resources>

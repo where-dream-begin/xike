@@ -310,6 +310,9 @@ fun LectureScreen(
     Box(Modifier.fillMaxSize()) {
         LiquidGlassBackdrop(Modifier.matchParentSize())
         Column(Modifier.fillMaxSize()) {
+            // 0.4.43：板书授课时隐藏外层顶栏，让整个顶部随页面滚动
+            var boardOpen by remember(state.lesson?.createdAt) { mutableStateOf(false) }
+            if (!(boardOpen && state.phase == LecturePhase.READY && state.lesson != null)) {
             GlassTopbar(
                 title = "AI 讲题",
                 subtitle = if (chatScopeType >= 0) "原 AI 对话的讲题视图 · 历史与资料已共享" else "读题 · 规范题 · 检索 · 备课 · 板书讲解",
@@ -322,6 +325,7 @@ fun LectureScreen(
                     }
                 }
             )
+            }
             when (state.phase) {
                 LecturePhase.INPUT -> LectureInputPage(
                     text = textInput,
@@ -392,7 +396,8 @@ fun LectureScreen(
                                 onGenerateTeachBackWork = { vm.generateTeachBackWork() },
                                 onBeginEditParagraph = { vm.beginEditParagraph(it) },
                                 onCancelEditParagraph = { vm.cancelEditParagraph() },
-                                onSaveParagraph = { i, t -> vm.saveParagraph(i, t) }
+                                onSaveParagraph = { i, t -> vm.saveParagraph(i, t) },
+                                onBoardOpenChange = { boardOpen = it }
                             )
                         }
                     } else {
@@ -1028,12 +1033,15 @@ private fun LectureResultPage(
     onGenerateTeachBackWork: () -> Unit,
     onBeginEditParagraph: (Int) -> Unit,
     onCancelEditParagraph: () -> Unit,
-    onSaveParagraph: (Int, String) -> Unit
+    onSaveParagraph: (Int, String) -> Unit,
+    onBoardOpenChange: (Boolean) -> Unit
 ) {
     var currentStep by remember(lesson.createdAt) { mutableIntStateOf(0) }
     var askStepTarget by remember(lesson.createdAt) { mutableStateOf<Int?>(null) }
     // 0.4.40：备课完成页只留「开始授课」；点开始后进入一步一屏的板书讲解界面
     var boardOpen by remember(lesson.createdAt) { mutableStateOf(false) }
+    // 同步给外层，让外层 GlassTopbar 知道什么时候隐藏
+    LaunchedEffect(boardOpen) { onBoardOpenChange(boardOpen) }
     var panelOpen by remember(lesson.createdAt) { mutableStateOf(false) }
     var teachBackOpen by remember(lesson.createdAt) { mutableStateOf(false) }
     var insightOpen by remember(lesson.createdAt) { mutableStateOf(false) }

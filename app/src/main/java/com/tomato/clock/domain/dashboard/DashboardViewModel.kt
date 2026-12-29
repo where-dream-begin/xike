@@ -8,12 +8,14 @@ import com.tomato.clock.data.repository.PomodoroRepository
 import com.tomato.clock.data.repository.SleepRepository
 import com.tomato.clock.data.repository.StudyReportRepository
 import com.tomato.clock.data.repository.TodoRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import java.util.Calendar
 
 class DashboardViewModel(
@@ -23,7 +25,9 @@ class DashboardViewModel(
     todoRepository: TodoRepository,
     private val now: () -> Long,
     /** 融合升级：看板内嵌学习报告 */
-    private val reportRepository: StudyReportRepository? = null
+    private val reportRepository: StudyReportRepository? = null,
+    /** 0.4.48：前台应用使用时长数据源（为空时该区块显示空数据，不影响其他看板内容） */
+    private val appUsageProvider: AppUsageProvider? = null
 ) : ViewModel() {
 
     /** 看板范围：false=本周（周一到今天，自然周），true=本月（按周分桶）——对应设计的分段控件 */
@@ -54,14 +58,34 @@ class DashboardViewModel(
 
     private val reportFlow = reportRepository?.observeAll() ?: flowOf(emptyList())
 
-    val data: StateFlow<DashboardData> = combine(rawFlow, isMonthFlow, reportFlow) { raw, month, reports ->
-        buildData(raw, month, reports)
+    /** 0.4.48：前台应用使用时长（UsageStatsManager 查询放到 IO 线程，结果回填 StateFlow） */
+    private val appUsageFlow = MutableStateFlow(AppUsageSnapshot())
+
+    init {
+        refreshAppUsage()
+    }
+
+    fun refreshAppUsage() {
+        val provider = appUsageProvider ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val snapshot = runCatching { provider.load(now()) }.getOrNull()
+            if (snapshot != null) appUsageFlow.value = snapshot
+        }
+    }
+
+    val data: StateFlow<DashboardData> = combine(rawFlow, isMonthFlow, reportFlow, appUsageFlow) { raw, month, reports, usage ->
+        buildData(raw, month, reports, usage)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DashboardData(
         todayFocusMinutes = 0, weekPomodoroCount = 0, monthExpenseCents = 0,
         focusBars = emptyList(), sleepLine = emptyList(), budgetBars = emptyList()
     ))
 
-    private fun buildData(raw: Raw, month: Boolean, reports: List<StudyReportEntity>): DashboardData {
+    private fun buildData(
+        raw: Raw,
+        month: Boolean,
+        reports: List<StudyReportEntity>,
+        appUsage: AppUsageSnapshot
+    ): DashboardData {
         val nowMillis = now()
         val todayStart = startOfDay(nowMillis)
         // 0.4.11：本周 = 自然周（周一 00:00 → 今天），不再用滚动的「近 7 日」——否则周/月经常出现完全一样的数字
@@ -96,7 +120,8 @@ class DashboardViewModel(
             recentReports = reportBriefs.take(3),
             rangeStartMillis = rangeStart,
             rangeEndMillis = effectiveEnd,
-            rangeExpenseCents = DashboardAggregator.expenseInRange(raw.entries, rangeStart, rangeEnd)
+            rangeExpenseCents = DashboardAggregator.expenseInRange(raw.entries, rangeStart, rangeEnd),
+            appUsage = appUsage
         )
     }
 

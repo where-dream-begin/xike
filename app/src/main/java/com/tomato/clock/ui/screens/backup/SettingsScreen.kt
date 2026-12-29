@@ -53,6 +53,7 @@ import com.tomato.clock.ui.components.GlassSurface
 import com.tomato.clock.ui.components.StrictModeCard
 import com.tomato.clock.ui.components.GlassTag
 import com.tomato.clock.ui.components.GlassTopbar
+import com.tomato.clock.ui.components.EyeCareCard
 import com.tomato.clock.ui.components.InkToneKind
 import com.tomato.clock.ui.theme.rememberGlassPalette
 import kotlinx.coroutines.launch
@@ -184,6 +185,10 @@ fun SettingsScreen(
             // —— 0.4.2 严格模式（与首页共用同一张开关卡片） ——
             GlassSectionHead("严格模式")
             StrictModeCard()
+
+            // —— 0.4.47 护眼灰度（本应用灰度 + 其他应用悬浮遮罩） ——
+            GlassSectionHead("护眼灰度")
+            EyeCareCard()
 
             // —— AI 配置 ——
             GlassSectionHead("AI 配置")

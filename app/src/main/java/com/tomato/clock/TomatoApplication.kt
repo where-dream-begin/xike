@@ -21,6 +21,8 @@ class TomatoApplication : Application(), AppContainerProvider {
 
     override fun onCreate() {
         super.onCreate()
+        // 0.4.47：AI JSON 失败样本日志（任务/模型/错误类型/原始输出）
+        com.tomato.clock.ai.AiJsonLog.init(this)
         ReminderCoordinator(
             todoRepository = container.pomodoroContainer.todoRepository,
             settingsRepository = container.settingsRepository,

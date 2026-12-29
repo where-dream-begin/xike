@@ -109,6 +109,12 @@ interface SettingsRepository {
 
     /** 0.4.28：用户确认已开启厂商自启动 */
     suspend fun setAutostartConfirmed(confirmed: Boolean) {}
+
+    /** 0.4.47：护眼灰度模式总开关（默认空实现兼容测试替身） */
+    suspend fun setEyeCareEnabled(enabled: Boolean) {}
+
+    /** 0.4.47：护眼模式下是否额外轻微降低对比度 */
+    suspend fun setEyeCareReduceContrast(enabled: Boolean) {}
 }
 
 class DataStoreSettingsRepository(
@@ -161,7 +167,9 @@ class DataStoreSettingsRepository(
             updateLastNotifiedVersion = p[SettingsKeys.UPDATE_LAST_NOTIFIED_VERSION] ?: "",
             lectureReadModel = p[SettingsKeys.LECTURE_READ_MODEL] ?: "",
             lectureSpeed = (p[SettingsKeys.LECTURE_SPEED] ?: 1f).coerceIn(0.5f, 3f),
-            autostartConfirmed = p[SettingsKeys.AUTOSTART_CONFIRMED] ?: false
+            autostartConfirmed = p[SettingsKeys.AUTOSTART_CONFIRMED] ?: false,
+            eyeCareEnabled = p[SettingsKeys.EYE_CARE_ENABLED] ?: false,
+            eyeCareReduceContrast = p[SettingsKeys.EYE_CARE_REDUCE_CONTRAST] ?: false
         )
     }
 
@@ -400,5 +408,13 @@ class DataStoreSettingsRepository(
 
     override suspend fun setAutostartConfirmed(confirmed: Boolean) {
         dataStore.edit { it[SettingsKeys.AUTOSTART_CONFIRMED] = confirmed }
+    }
+
+    override suspend fun setEyeCareEnabled(enabled: Boolean) {
+        dataStore.edit { it[SettingsKeys.EYE_CARE_ENABLED] = enabled }
+    }
+
+    override suspend fun setEyeCareReduceContrast(enabled: Boolean) {
+        dataStore.edit { it[SettingsKeys.EYE_CARE_REDUCE_CONTRAST] = enabled }
     }
 }

@@ -57,5 +57,9 @@ data class AppSettings(
     /** 0.4.27：AI 讲题朗读倍速（0.5–3.0） */
     val lectureSpeed: Float = 1f,
     /** 0.4.28：用户已在厂商自启动页面确认开启 */
-    val autostartConfirmed: Boolean = false
+    val autostartConfirmed: Boolean = false,
+    /** 0.4.47：护眼灰度模式（本应用灰度 + 降亮度；其他应用用悬浮窗遮罩） */
+    val eyeCareEnabled: Boolean = false,
+    /** 0.4.47：护眼模式下进一步轻微降低对比度 */
+    val eyeCareReduceContrast: Boolean = false
 )

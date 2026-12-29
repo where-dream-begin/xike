@@ -126,13 +126,11 @@ class SubjectOrganizer(private val aiClient: AiClient) {
             return out.map { SubjectAssignment(it.key, it.value) }
         }
 
-        /** 容忍 ```json 围栏与前后说明，取最外层对象。 */
-        fun extractJsonObject(raw: String): JsonObject? {
-            val text = raw.trim()
-            val start = text.indexOf('{')
-            val end = text.lastIndexOf('}')
-            if (start < 0 || end <= start) return null
-            return runCatching { json.parseToJsonElement(text.substring(start, end + 1)) as? JsonObject }.getOrNull()
-        }
+        /** 0.4.47：抽取 + 轻量修复（围栏/说明文字/尾逗号/单引号/截断）统一走 JsonResilience。 */
+        fun extractJsonObject(raw: String): JsonObject? =
+            when (val r = com.tomato.clock.ai.JsonResilience.parseObject(raw)) {
+                is com.tomato.clock.ai.JsonResilience.Result.Ok -> r.obj
+                is com.tomato.clock.ai.JsonResilience.Result.Failed -> null
+            }
     }
 }

@@ -70,4 +70,7 @@ object SettingsKeys {
     val UPDATE_MIRROR_FIRST = booleanPreferencesKey("update_mirror_first")
     val UPDATE_LAST_CHECK_AT = longPreferencesKey("update_last_check_at")
     val UPDATE_LAST_NOTIFIED_VERSION = stringPreferencesKey("update_last_notified_version")
+    // 0.4.47：护眼灰度模式（本应用灰度渲染 + 其他应用悬浮窗遮罩）
+    val EYE_CARE_ENABLED = booleanPreferencesKey("eye_care_enabled")
+    val EYE_CARE_REDUCE_CONTRAST = booleanPreferencesKey("eye_care_reduce_contrast")
 }

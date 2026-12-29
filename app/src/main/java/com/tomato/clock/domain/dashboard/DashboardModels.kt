@@ -51,7 +51,9 @@ data class DashboardData(
     /** 0.4.11：当前选择范围（周/月）的起止与范围内支出；顶部汇总、睡眠折线都跟范围走 */
     val rangeStartMillis: Long = 0L,
     val rangeEndMillis: Long = 0L,
-    val rangeExpenseCents: Long = 0L
+    val rangeExpenseCents: Long = 0L,
+    /** 0.4.48：今天 / 本周 / 本月 前台应用使用时长 */
+    val appUsage: AppUsageSnapshot = AppUsageSnapshot()
 )
 
 object DashboardAggregator {

@@ -24,29 +24,48 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tomato.clock.domain.lecture.LectureCueSplitter
 import com.tomato.clock.domain.lecture.LectureLesson
 import com.tomato.clock.domain.lecture.LectureProblem
 import com.tomato.clock.domain.lecture.LectureStep
 import com.tomato.clock.domain.lecture.LectureTutorTurn
+import com.tomato.clock.domain.lecture.LectureVisual
 import com.tomato.clock.domain.lecture.LectureWarmupRules
 import com.tomato.clock.domain.lecture.MathPretty
 import com.tomato.clock.ui.components.GlassPillButton
@@ -54,12 +73,36 @@ import com.tomato.clock.ui.components.GlassPrimaryButton
 import com.tomato.clock.ui.components.LatexMathText
 import com.tomato.clock.ui.theme.GlassPalette
 import com.tomato.clock.ui.theme.rememberGlassPalette
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** 关键方法卡（浅黄便利贴）配色 */
 private val MethodFill = Color(0x26E8B35A)
 private val MethodBorder = Color(0x66E0A84A)
 private val SummaryFill = Color(0x224C9A6A)
 private val SummaryBorder = Color(0x665B9E7A)
+
+/**
+ * 0.4.41：一句一行的板书时间轴。
+ * 每行对应一条 cue（模型给的或本地切句），板书按行逐字写出，TTS 同时朗读同一句。
+ */
+private data class BoardLine(
+    val step: Int,
+    val lineInStep: Int,
+    val lineCount: Int,
+    val text: String
+)
+
+private fun buildBoardLines(lesson: LectureLesson): List<BoardLine> =
+    lesson.steps.flatMapIndexed { stepIndex, step ->
+        val says = step.cues.map { it.say }.filter { it.isNotBlank() }
+            .ifEmpty { LectureCueSplitter.split(step.narration).map { it.say } }
+            .filter { it.isNotBlank() }
+            .ifEmpty { listOf(step.narration.ifBlank { step.title }.ifBlank { "第 ${stepIndex + 1} 步" }) }
+        says.mapIndexed { lineIndex, say ->
+            BoardLine(step = stepIndex, lineInStep = lineIndex, lineCount = says.size, text = say)
+        }
+    }
 
 /**
  * 0.4.40：极简「备课完成」页。
@@ -94,6 +137,10 @@ internal fun LectureReadyPanel(
         progressNote?.let { note ->
             Text(note, fontSize = 11.5.sp, lineHeight = 18.sp, color = p.accent)
         }
+        Text(
+            "点「开始授课」后会自动逐句讲解并朗读：讲到需要动图的地方，画面会自己滑上去演示，讲完再滑回板书。",
+            fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted
+        )
         Spacer(Modifier.weight(1f))
         GlassPrimaryButton(
             text = "开始授课",
@@ -113,8 +160,9 @@ internal fun LectureReadyPanel(
 }
 
 /**
- * 0.4.40：一步一屏的板书讲解界面（对齐欧拉讲题）。
- * 上：原题锚点固定；中：板书按「下一步」逐条写出；下：我要提问 / 换我来讲 / 下一步·回看。
+ * 0.4.41：自动播放的板书课堂。
+ * 顶部原题固定；「先想一想」下方是动画舞台（需要时自动滑上去演示）；板书按句逐字写出；
+ * 底栏上方实时显示正在朗读的内容，底栏提供暂停/上一句/下一句/倍速/回看。
  */
 @Composable
 internal fun LectureBoardView(
@@ -126,124 +174,517 @@ internal fun LectureBoardView(
     onExit: () -> Unit
 ) {
     val p = rememberGlassPalette()
+    val context = LocalContext.current
     val steps = lesson.steps
-    val total = steps.size
-    var revealed by remember(lesson.createdAt) { mutableIntStateOf(0) }
-    val scroll = rememberScrollState()
+    val lines = remember(lesson.createdAt) { buildBoardLines(lesson) }
     val warmups = remember(lesson.createdAt, lesson.warmups, lesson.quickChecks) {
         LectureWarmupRules.resolve(lesson)
     }
-    // 每写出一步就滚到最新位置，学生视线始终跟着板书走
-    LaunchedEffect(revealed) {
-        if (revealed > 0) scroll.animateScrollTo(scroll.maxValue)
+    // 每一步在整条时间轴上的第一行下标，用来判断「这一行讲到没有」
+    val stepStart = remember(lines) {
+        val map = LinkedHashMap<Int, Int>()
+        lines.forEachIndexed { i, l -> if (!map.containsKey(l.step)) map[l.step] = i }
+        map
     }
 
-    Column(Modifier.fillMaxSize()) {
-        // 顶栏：返回 + 进度 + 学情
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Box(
-                Modifier.size(36.dp).clip(CircleShape).background(p.chipFill)
-                    .border(1.dp, p.chipBorder, CircleShape).clickable(onClick = onExit),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = p.text, modifier = Modifier.size(18.dp))
-            }
-            Spacer(Modifier.weight(1f))
-            Text(
-                if (total == 0) "板书讲解" else "第 ${revealed.coerceAtLeast(1)}/${total.coerceAtLeast(1)} 步",
-                fontSize = 12.sp,
-                color = p.muted
-            )
-            Spacer(Modifier.weight(1f))
-            GlassPillButton(text = "学情", onClick = onOpenInsight)
+    var cursor by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    var typed by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    var playing by remember(lesson.createdAt) { mutableStateOf(lines.isNotEmpty()) }
+    var speed by remember(lesson.createdAt) { mutableFloatStateOf(1f) }
+    var moreMenuOpen by remember(lesson.createdAt) { mutableStateOf(false) }
+    // 0.4.44：先显示「先想一想」，等首句语音开始合成（或语音不可用时回退）后才展开板书
+    var boardReady by remember(lesson.createdAt) { mutableStateOf(false) }
+    // 已经发起过朗读的 cursor，避免首句被重复 speak 打断
+    var spokenCursor by remember(lesson.createdAt) { mutableIntStateOf(-1) }
+    var replayTick by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    var ttsReady by remember { mutableStateOf<Boolean?>(null) }
+    var speechUnavailable by remember { mutableStateOf(false) }
+    val narrator = remember { LectureNarrator(context) }
+    DisposableEffect(Unit) {
+        narrator.onSystemReady = { ok -> ttsReady = ok }
+        // 系统引擎可能在本组合挂载前就初始化完成，补读一次结果避免一直停在「想一想」
+        narrator.systemLastReady()?.let { ttsReady = it }
+        onDispose { narrator.release() }
+    }
+
+    val scroll = rememberScrollState()
+    var animTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
+    val stepTops = remember(lesson.createdAt) { mutableStateMapOf<Int, Int>() }
+    val lineLocalTops = remember(lesson.createdAt) { mutableStateMapOf<Int, Int>() }
+    var problemTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
+    var problemHeight by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    var viewportHeight by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    val density = LocalDensity.current
+
+    val currentLine = lines.getOrNull(cursor)
+    val currentStep = currentLine?.step ?: (steps.size - 1).coerceAtLeast(0)
+    val finished = lines.isNotEmpty() && cursor >= lines.size
+    val revealed = when {
+        lines.isEmpty() -> 0
+        !boardReady -> 0
+        finished -> steps.size
+        else -> currentStep + 1
+    }
+    val currentVisual = steps.getOrNull(currentStep)?.visual
+    val visualForStage = currentVisual?.takeIf { boardReady && canRenderLectureVisual(it) }
+    val hasVisual = visualForStage != null
+
+    val showStickyProblem by remember(lesson.createdAt) {
+        derivedStateOf { problemTop >= 0 && scroll.value >= problemTop }
+    }
+    val stickyReservePx = remember(problemHeight, density) {
+        if (problemHeight > 0) problemHeight + with(density) { 16.dp.roundToPx() } else 0
+    }
+    val bottomReservePx = remember(density) { with(density) { 132.dp.roundToPx() } }
+    val adjustedScrollTarget: (Int) -> Int = { contentY ->
+        when {
+            problemTop < 0 -> contentY.coerceAtLeast(0)
+            contentY - stickyReservePx >= problemTop -> (contentY - stickyReservePx).coerceAtLeast(0)
+            else -> contentY.coerceAtLeast(0)
         }
+    }
 
-        ProblemPlainCard(problem = lesson.problem, p = p, modifier = Modifier.padding(horizontal = 14.dp))
+    // 0.4.46：云端 TTS 优先——先显示「先想一想」，等首句语音合成完成后再进入板书；云端失败自动回退系统 TTS
+    LaunchedEffect(playing, cursor, replayTick, speed) {
+        if (!playing || boardReady || cursor != 0) return@LaunchedEffect
+        val line = lines.firstOrNull()
+        if (line == null) {
+            boardReady = true
+            return@LaunchedEffect
+        }
+        // 先让学生看到「先想一想」
+        delay((900f / speed).toLong().coerceAtLeast(300L))
+        narrator.speed = speed
+        // 1) 云端 TTS：首句合成完成即开始板书并朗读
+        val cloudClip = narrator.clip(line.text)
+        if (cloudClip != null && narrator.playClip(cloudClip) { }) {
+            speechUnavailable = false
+            spokenCursor = 0
+            boardReady = true
+            return@LaunchedEffect
+        }
+        // 2) 云端失败：回退系统 TTS（最多等它初始化 1.5 秒）
+        var waited = 0L
+        while (ttsReady == null && waited < 1500L) {
+            delay(100L)
+            waited += 100L
+        }
+        if (ttsReady == true && narrator.systemSpeak("cue-0", line.text)) {
+            speechUnavailable = false
+            spokenCursor = 0
+        } else {
+            speechUnavailable = true
+        }
+        boardReady = true
+    }
 
-        // 板书：先想一想 → 逐步推导 → 关键方法 / 全课归纳
-        Column(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)
-                .padding(horizontal = 14.dp).padding(top = 10.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            LectureWarmupBoard(warmups = warmups, lesson = lesson, p = p)
-            steps.take(revealed).forEachIndexed { index, step ->
-                AnimatedVisibility(
-                    visible = true,
-                    enter = fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 6 }
+    // 一句一句自动推进：云端 TTS 优先（失败回退系统 TTS）+ 板书逐字写出
+    LaunchedEffect(cursor, playing, speed, boardReady, replayTick) {
+        if (!playing || !boardReady) return@LaunchedEffect
+        val line = lines.getOrNull(cursor) ?: return@LaunchedEffect
+        narrator.speed = speed
+        var clipDurationMs = 0L
+        if (spokenCursor != cursor) {
+            val clip = narrator.clip(line.text)
+            val cloudPlayed = clip != null && narrator.playClip(clip) { }
+            if (cloudPlayed) {
+                clipDurationMs = narrator.durationMs()
+                speechUnavailable = false
+            } else if (ttsReady == true && narrator.systemSpeak("cue-$cursor", line.text)) {
+                speechUnavailable = false
+            } else {
+                speechUnavailable = true
+            }
+            spokenCursor = cursor
+        } else if (narrator.isPlaying()) {
+            // 首句由「先想一想」阶段启动 / 或切换倍速后重算节奏
+            clipDurationMs = narrator.durationMs()
+        }
+        // 后台预取下句云端语音，句间衔接更顺
+        lines.getOrNull(cursor + 1)?.takeIf { it.text.isNotBlank() }?.let { next ->
+            launch { narrator.prefetch(next.text) }
+        }
+        // 有云端音频时按音频时长分摊每字节奏，没有则回退固定节奏
+        val perChar = if (clipDurationMs > 0L) {
+            (clipDurationMs.toFloat() / speed / line.text.length.coerceAtLeast(1))
+                .toLong().coerceIn(40L, 500L)
+        } else {
+            (200f / speed).toLong().coerceIn(40L, 420L)
+        }
+        var i = typed
+        while (i < line.text.length) {
+            delay(perChar)
+            i += 1
+            typed = i
+        }
+        // 本步最后一句：动画舞台停留做对比 → 滑回本步板书 → 再看板书继续
+        val lastOfStep = line.lineInStep == line.lineCount - 1
+        val stepVisual = steps.getOrNull(line.step)?.visual
+        val stepHasVisual = stepVisual != null && canRenderLectureVisual(stepVisual)
+        if (lastOfStep && stepHasVisual) {
+            delay((1100f / speed).toLong().coerceAtLeast(400L))
+            val back = stepTops[line.step] ?: -1
+            if (back >= 0) runCatching { scroll.animateScrollTo(adjustedScrollTarget(back)) }
+            delay((700f / speed).toLong().coerceAtLeast(260L))
+        } else {
+            delay(((if (lastOfStep) 1200f else 420f) / speed).toLong().coerceAtLeast(150L))
+        }
+        if (cursor < lines.lastIndex) {
+            cursor += 1
+            typed = 0
+        } else {
+            playing = false
+        }
+    }
+
+    // 回看：回到顶部重新从「先想一想」开始
+    LaunchedEffect(replayTick) {
+        if (replayTick > 0) runCatching { scroll.animateScrollTo(0) }
+    }
+
+    // 0.4.44：文字稿讲到哪，页面就跟到哪（吸顶原题不遮挡当前板书）
+    LaunchedEffect(cursor, boardReady, finished, hasVisual, animTop, problemTop, viewportHeight, replayTick) {
+        if (!boardReady || finished) return@LaunchedEffect
+        val line = lines.getOrNull(cursor) ?: return@LaunchedEffect
+        // 等两帧让新行 / 动画舞台完成布局测量
+        withFrameNanos { }
+        withFrameNanos { }
+        val stepTop = stepTops[line.step] ?: -1
+        if (stepTop < 0) return@LaunchedEffect
+        if (line.lineInStep == 0) {
+            val contentY = if (hasVisual && animTop >= 0) animTop else stepTop
+            val target = adjustedScrollTarget(contentY)
+            if (target > 0 && target != scroll.value) runCatching { scroll.animateScrollTo(target) }
+        } else {
+            val localY = lineLocalTops[cursor] ?: return@LaunchedEffect
+            if (viewportHeight <= 0) return@LaunchedEffect
+            val lineY = stepTop + localY
+            val reserve = if (problemTop >= 0 && lineY >= problemTop) stickyReservePx else 0
+            val padTop = with(density) { 12.dp.roundToPx() }
+            val lineGuard = with(density) { 44.dp.roundToPx() }
+            val visibleTop = scroll.value + reserve + padTop
+            val visibleBottom = scroll.value + viewportHeight - bottomReservePx
+            if (lineY < visibleTop || lineY > visibleBottom - lineGuard) {
+                val lead = with(density) { 64.dp.roundToPx() }
+                val target = (lineY - reserve - lead).coerceAtLeast(0)
+                if (target != scroll.value) runCatching { scroll.animateScrollTo(target) }
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize()) {
+        // 全屏滚动：内层顶栏（返回/⋮）+ 进度标题 + 原题全部随页面滚动
+        Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { viewportHeight = it.height }) {
+            Column(
+                Modifier.fillMaxSize().verticalScroll(scroll)
+                    .padding(horizontal = 14.dp).padding(top = 10.dp, bottom = 120.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 内层顶栏：随页面一起上滑
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    BoardStepBlock(
-                        index = index,
-                        step = step,
-                        isLatest = index == revealed - 1,
-                        tutorTurns = tutorTurns,
-                        onAsk = { onAskStep(index) },
-                        p = p
+                    CircleTopIconButton(icon = Icons.AutoMirrored.Filled.ArrowBack, desc = "返回", p = p, onClick = onExit)
+                    Spacer(Modifier.weight(1f))
+                    Box {
+                        Box(
+                            Modifier.size(40.dp).clip(CircleShape)
+                                .background(p.chipFill)
+                                .border(1.dp, p.chipBorder, CircleShape)
+                                .clickable { moreMenuOpen = true },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Filled.MoreVert,
+                                contentDescription = "更多",
+                                tint = p.text,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = moreMenuOpen,
+                            onDismissRequest = { moreMenuOpen = false },
+                            modifier = Modifier.background(p.panelBottom)
+                        ) {
+                            DropdownMenuItemGlass("换你来讲", p = p, onClick = {
+                                moreMenuOpen = false
+                                onOpenTeachBack()
+                            })
+                            DropdownMenuItemGlass("功能调节 · 学情", p = p, onClick = {
+                                moreMenuOpen = false
+                                onOpenInsight()
+                            })
+                            DropdownMenuItemGlass(
+                                text = "倍速 ${speedLabel(speed)}",
+                                p = p,
+                                onClick = {
+                                    speed = when (speed) {
+                                        1f -> 1.25f
+                                        1.25f -> 1.5f
+                                        1.5f -> 0.75f
+                                        else -> 1f
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // 进度标题：随页面一起滑动
+                Text(
+                    if (steps.isEmpty()) "板书讲解" else "第 ${revealed.coerceIn(1, steps.size)}/${steps.size} 步",
+                    fontSize = 12.sp,
+                    color = p.muted
+                )
+                ProblemPlainCard(
+                    problem = lesson.problem,
+                    p = p,
+                    modifier = Modifier
+                        .onGloballyPositioned { problemTop = it.positionInParent().y.toInt() }
+                        .onSizeChanged { problemHeight = it.height }
+                )
+
+                LectureWarmupBoard(warmups = warmups, lesson = lesson, p = p)
+
+            // 动画舞台：固定在「先想一想」下方，只在当前步骤需要演示时出现
+            val stageVisual = visualForStage
+            if (stageVisual != null) {
+                val stepLineCount = currentLine?.lineCount ?: 1
+                val done = (currentLine?.lineInStep ?: 0) + (typed.toFloat() / (currentLine?.text?.length ?: 1).coerceAtLeast(1))
+                val progress = (done / stepLineCount.toFloat()).coerceIn(0.02f, 1f)
+                Column(
+                    Modifier.fillMaxWidth()
+                        .onGloballyPositioned { animTop = it.positionInParent().y.toInt() }
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.codeFill)
+                        .border(1.dp, p.chipBorder, RoundedCornerShape(14.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("动画演示", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = p.accent)
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            if (stageVisual.caption.isNotBlank()) stageVisual.caption else "跟着讲解同步绘制",
+                            fontSize = 10.sp, color = p.muted
+                        )
+                    }
+                    LectureVisualCanvas(
+                        visual = stageVisual,
+                        progress = progress,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
+            } else if (animTop >= 0) {
+                // 本步不需要动画：舞台收起，避免占位
+                LaunchedEffect(Unit) { animTop = -1 }
             }
-            if (revealed >= total) {
+
+            steps.take(revealed).forEachIndexed { index, step ->
+                Column(
+                    Modifier.onGloballyPositioned { stepTops[index] = it.positionInParent().y.toInt() }
+                ) {
+                    AnimatedVisibility(
+                        visible = true,
+                        enter = fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 6 }
+                    ) {
+                        BoardStepBlock(
+                            index = index,
+                            step = step,
+                            lines = lines.filter { it.step == index },
+                            globalStart = stepStart[index] ?: 0,
+                            cursor = cursor,
+                            typed = typed,
+                            tutorTurns = tutorTurns,
+                            p = p,
+                            onLineTop = { global, localY -> lineLocalTops[global] = localY }
+                        )
+                    }
+                }
+            }
+
+            if (finished) {
                 LectureKeyMethodCard(lesson = lesson, p = p)
                 LectureSummaryCard(lesson = lesson, p = p)
             }
-            if (total == 0) {
+            if (steps.isEmpty()) {
                 Text(
                     "这一课没有分步板书，可以直接看下面的关键方法与归纳。",
                     fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted
                 )
             }
+            }
+        }
         }
 
-        // 底部固定控制条
+        // 0.4.44：题目滑到顶后吸顶固定（类似待办页分段栏吸顶）
+        if (showStickyProblem) {
+            Box(
+                Modifier.align(Alignment.TopCenter).fillMaxWidth()
+                    .background(p.strongBottom.copy(alpha = 0.99f))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                ProblemPlainCard(problem = lesson.problem, p = p)
+            }
+        }
+
+        // ── 以下悬浮层在外部 Box 上（不在 Column 里），使用 align 贴底 ──
+
+        // 实时字幕（首句合成前不显示文字稿）：放在麦克风与播放胶囊之间，与两端按钮同层对齐
+        val subtitle = if (boardReady) currentLine?.text.orEmpty() else ""
+
+        // 底栏（0.4.45）：透明悬浮，麦克风 + 中间字幕 + 右侧播放胶囊
         Row(
-            Modifier.fillMaxWidth().background(p.panelBottom.copy(alpha = 0.92f))
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Modifier.align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            BoardBarAction(
-                icon = { tint -> Icon(Icons.Filled.Mic, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
-                label = "我要提问",
-                onClick = { onAskStep((revealed - 1).coerceAtLeast(0)) },
-                p = p
-            )
-            BoardBarAction(
-                icon = { tint -> Icon(Icons.Filled.RecordVoiceOver, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) },
-                label = "换我来讲",
-                onClick = onOpenTeachBack,
-                p = p
-            )
-            Box(Modifier.weight(1.6f)) {
-                GlassPrimaryButton(
-                    text = if (revealed < total) "下一步" else "回看",
-                    onClick = {
-                        if (revealed < total) revealed++ else revealed = 0
-                    },
-                    modifier = Modifier.fillMaxWidth().height(46.dp)
+            // 左下：圆形麦克风白卡
+            Box(
+                Modifier.size(48.dp).clip(CircleShape)
+                    .background(p.chipFill)
+                    .border(1.dp, p.chipBorder, CircleShape)
+                    .clickable { onAskStep(currentStep) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.Mic,
+                    contentDescription = "我要提问",
+                    tint = p.text,
+                    modifier = Modifier.size(20.dp)
                 )
             }
+
+            // 中间：字幕（与按钮同色系玻璃胶囊，轻背景 + 细描边，不抢主视野）
+            if (subtitle.isNotBlank()) {
+                Row(
+                    Modifier.weight(1f)
+                        .padding(horizontal = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.chipFill)
+                        .border(1.dp, p.chipBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier.size(4.dp).clip(CircleShape)
+                            .background(if (playing) p.accent else p.muted)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        buildAnnotatedString {
+                            val shown = typed.coerceIn(0, subtitle.length)
+                            withStyle(SpanStyle(color = p.text)) { append(subtitle.take(shown)) }
+                            withStyle(SpanStyle(color = p.muted.copy(alpha = 0.55f))) { append(subtitle.drop(shown)) }
+                        },
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        maxLines = 2
+                    )
+                }
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+
+            // 右下：胶囊（左回看 + 竖线分隔 + 右播放/暂停）
+            Row(
+                Modifier.clip(RoundedCornerShape(26.dp))
+                    .background(p.chipFill)
+                    .border(1.dp, p.chipBorder, RoundedCornerShape(26.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Filled.KeyboardArrowLeft,
+                    contentDescription = "回看",
+                    tint = p.muted,
+                    modifier = Modifier.size(22.dp).clickable {
+                        narrator.stop()
+                        cursor = 0
+                        typed = 0
+                        spokenCursor = -1
+                        boardReady = false
+                        playing = true
+                        replayTick += 1
+                        animTop = -1
+                        stepTops.clear()
+                        lineLocalTops.clear()
+                    }
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier.width(1.dp).height(20.dp).background(p.chipBorder)
+                )
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                    contentDescription = if (playing) "暂停" else "播放",
+                    tint = p.accent,
+                    modifier = Modifier.size(24.dp).clickable {
+                        if (playing) {
+                            narrator.stop()
+                            spokenCursor = -1
+                        } else {
+                            // 继续时从当前句开头重新朗读并逐字写出，保证音画同步
+                            typed = 0
+                            spokenCursor = -1
+                        }
+                        playing = !playing
+                    }
+                )
+            }
+        }
+        if (speechUnavailable) {
+            Text(
+                "云端与系统语音均不可用，已按节奏计时讲解（检查网络或安装中文语音）。",
+                fontSize = 10.sp, color = p.muted,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 16.dp).padding(bottom = 72.dp)
+            )
         }
     }
 }
 
+/** 顶栏圆形图标按钮（截图样式）。 */
 @Composable
-private fun BoardBarAction(
-    icon: @Composable (Color) -> Unit,
-    label: String,
-    onClick: () -> Unit,
-    p: GlassPalette
+private fun CircleTopIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    desc: String,
+    p: GlassPalette,
+    onClick: () -> Unit
 ) {
-    Column(
-        Modifier.clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick).padding(horizontal = 6.dp, vertical = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
+    Box(
+        Modifier.size(40.dp).clip(CircleShape)
+            .background(p.chipFill)
+            .border(1.dp, p.chipBorder, CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
-        icon(p.muted)
-        Spacer(Modifier.height(2.dp))
-        Text(label, fontSize = 10.sp, color = p.muted, textAlign = TextAlign.Center)
+        Icon(icon, contentDescription = desc, tint = p.text, modifier = Modifier.size(18.dp))
     }
+}
+
+/** 「⋮ 更多」下拉菜单项（玻璃风）。 */
+@Composable
+private fun DropdownMenuItemGlass(text: String, p: GlassPalette, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick)
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, fontSize = 14.sp, color = p.text)
+    }
+}
+
+/** 倍速文案。 */
+private fun speedLabel(speed: Float): String = when (speed) {
+    1f -> "1.0x"
+    1.25f -> "1.25x"
+    1.5f -> "1.5x"
+    0.75f -> "0.75x"
+    else -> "1.0x"
 }
 
 /** 顶部固定原题（纯文本卡片，不占大块高度）。 */
@@ -258,7 +699,7 @@ internal fun ProblemPlainCard(problem: LectureProblem, p: GlassPalette, modifier
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("原题", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = p.accent)
             Spacer(Modifier.width(8.dp))
-            Text("求什么、怎么做，跟着下面一步一步走", fontSize = 10.sp, color = p.muted)
+            Text("先看题面，再跟着板书一步一步推", fontSize = 10.sp, color = p.muted)
         }
         Spacer(Modifier.height(5.dp))
         LatexMathText(
@@ -309,15 +750,21 @@ private fun LectureWarmupBoard(
     }
 }
 
-/** 一条板书步骤：编号 + 标题 + 关键标记 + 目标 + 蓝框推导 + 问答/就在此步的追问。 */
+/**
+ * 一条板书步骤：编号 + 标题 + 关键标记 + 目标 + 蓝框公式 + 逐句写出的讲解行。
+ * 讲解行按时间轴一行一行出现，正在讲的一行逐字显示，还没讲到的行不出现——像老师在黑板上边讲边写。
+ */
 @Composable
 private fun BoardStepBlock(
     index: Int,
     step: LectureStep,
-    isLatest: Boolean,
+    lines: List<BoardLine>,
+    globalStart: Int,
+    cursor: Int,
+    typed: Int,
     tutorTurns: List<LectureTutorTurn>,
-    onAsk: () -> Unit,
-    p: GlassPalette
+    p: GlassPalette,
+    onLineTop: (Int, Int) -> Unit = { _, _ -> }
 ) {
     val aiTurns = tutorTurns.filter { it.stepIndex == index && it.role == "ai" }
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -353,7 +800,6 @@ private fun BoardStepBlock(
                 fontSize = 12.sp, lineHeight = 19.sp, color = p.muted
             )
         }
-        // 蓝框推导区：公式 + 蓝色旁注（一句一动作的 cue）
         if (step.formula.isNotBlank() || step.board.isNotBlank()) {
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
@@ -362,47 +808,48 @@ private fun BoardStepBlock(
                     .padding(horizontal = 11.dp, vertical = 9.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (step.formula.isNotBlank()) {
-                        LatexMathText(
-                            text = step.formula,
-                            dark = p.isDark,
-                            fontSize = 15.sp,
-                            lineHeight = 24.sp,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (!isLatest) {
-                            Spacer(Modifier.width(6.dp))
-                            Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Color(0xFF4C9A6A))
-                        }
-                    } else {
-                        Text(
-                            MathPretty.pretty(step.board),
-                            fontSize = 13.sp, lineHeight = 21.sp, color = p.text,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                }
-                // 只显示模型显式给出的「一句一动作」旁注；本地自动切句与讲解稿重复，不再重复展示
-                val notes = step.cues.map { it.say }.filter { it.isNotBlank() }.take(2)
-                if (notes.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        notes.forEach { note ->
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                Text("→ " + MathPretty.pretty(note), fontSize = 11.5.sp, lineHeight = 18.sp, color = p.accent)
-                            }
-                        }
-                    }
+                if (step.formula.isNotBlank()) {
+                    LatexMathText(
+                        text = step.formula,
+                        dark = p.isDark,
+                        fontSize = 15.sp,
+                        lineHeight = 24.sp,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    Text(
+                        MathPretty.pretty(step.board),
+                        fontSize = 13.sp, lineHeight = 21.sp, color = p.text
+                    )
                 }
             }
         }
-        if (step.narration.isNotBlank() && step.narration != step.board) {
-            Text(
-                step.narration,
-                fontSize = 12.5.sp, lineHeight = 20.sp, color = p.text.copy(alpha = 0.86f)
-            )
+        // 逐句板书：已讲完的整行显示；正在讲的一行严格随文字稿逐字出现，未讲的还不出现
+        lines.forEachIndexed { i, line ->
+            val global = globalStart + i
+            when {
+                global < cursor -> Text(
+                    MathPretty.pretty(line.text),
+                    modifier = Modifier.onGloballyPositioned {
+                        onLineTop(global, it.positionInParent().y.toInt())
+                    },
+                    fontSize = 12.5.sp, lineHeight = 20.sp, color = p.text.copy(alpha = 0.9f)
+                )
+                global == cursor -> Text(
+                    text = buildAnnotatedString {
+                        val shown = typed.coerceIn(0, line.text.length)
+                        withStyle(SpanStyle(color = p.text, fontWeight = FontWeight.Medium)) {
+                            append(MathPretty.pretty(line.text.take(shown)))
+                        }
+                    },
+                    modifier = Modifier.onGloballyPositioned {
+                        onLineTop(global, it.positionInParent().y.toInt())
+                    },
+                    fontSize = 12.5.sp, lineHeight = 20.sp
+                )
+                else -> Unit
+            }
         }
-        // 就地答疑：AI 的回答留在这一步下面
         aiTurns.forEach { turn ->
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
@@ -413,9 +860,6 @@ private fun BoardStepBlock(
                 Text("老师答疑", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.accent)
                 Text(turn.text, fontSize = 12.sp, lineHeight = 19.sp, color = p.text)
             }
-        }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            GlassPillButton(text = "问这一步", onClick = onAsk)
         }
     }
 }

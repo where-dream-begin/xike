@@ -16,6 +16,7 @@ import com.tomato.clock.domain.lecture.LectureVerifyStatus
 import com.tomato.clock.domain.lecture.LectureCheckpoint
 import com.tomato.clock.domain.lecture.LectureDemo
 import com.tomato.clock.domain.lecture.LectureEvent
+import com.tomato.clock.domain.lecture.LectureFallback
 import com.tomato.clock.domain.lecture.LectureInput
 import com.tomato.clock.domain.lecture.LectureLesson
 import com.tomato.clock.domain.lecture.LectureOutlineItem
@@ -333,9 +334,40 @@ class LectureViewModel(
                         }
                     }
                     is LectureResult.Failure -> {
+                        // 0.4.47：备课分镜多次修复/重试仍失败 → 降级为纯文本讲解（不分镜），不把用户卡在失败页
+                        val snapshot = _state.value
+                        val problem = snapshot.problem
+                        val fallback = if (snapshot.lesson == null && result.stage == LectureStage.PREPARE && problem != null) {
+                            LectureFallback.plainLesson(
+                                problem,
+                                snapshot.originalText.ifBlank { problem.normalizedText }
+                            )
+                        } else null
                         _state.update {
                             val hasPlayableDraft = it.lesson != null
-                            it.copy(
+                            if (fallback != null) {
+                                it.copy(
+                                    phase = LecturePhase.READY,
+                                    lesson = fallback,
+                                    problem = problem,
+                                    originalText = fallback.originalText,
+                                    sources = fallback.sources,
+                                    retrievalNote = fallback.retrievalNote,
+                                    outline = fallback.outline,
+                                    quickChecks = emptyList(),
+                                    variant = null,
+                                    errorMessage = null,
+                                    errorStage = null,
+                                    activeStage = LectureStage.TEACH,
+                                    stages = it.stages + (LectureStage.TEACH to LectureStageStatus.RUNNING),
+                                    generationComplete = true,
+                                    generatedSteps = fallback.steps.size,
+                                    plannedSteps = fallback.outline.size,
+                                    continuationError = null,
+                                    liveLog = appendLog(it.liveLog, "分镜生成失败，已降级为纯文本讲解"),
+                                    resumeLabel = checkpoint.resumeLabel
+                                )
+                            } else it.copy(
                                 // 第一段已经能听：失败不再把用户踢出播放器，保留当前步骤等续写。
                                 phase = if (hasPlayableDraft) LecturePhase.READY else LecturePhase.ERROR,
                                 errorMessage = result.message,

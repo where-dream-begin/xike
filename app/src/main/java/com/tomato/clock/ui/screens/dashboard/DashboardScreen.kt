@@ -26,9 +26,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -44,14 +48,23 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import android.content.Intent
+import android.provider.Settings
 import com.tomato.clock.di.appContainer
+import com.tomato.clock.domain.dashboard.AppUsageItem
+import com.tomato.clock.domain.dashboard.AppUsageRange
+import com.tomato.clock.domain.dashboard.AppUsageSnapshot
 import com.tomato.clock.domain.dashboard.CategorySpend
 import com.tomato.clock.domain.dashboard.DailyFocusPoint
 import com.tomato.clock.domain.dashboard.DashboardData
 import com.tomato.clock.domain.dashboard.DashboardViewModel
 import com.tomato.clock.domain.dashboard.FocusTimelineItem
 import com.tomato.clock.domain.dashboard.ReportBrief
+import com.tomato.clock.service.usage.AndroidAppUsageProvider
 import com.tomato.clock.domain.state.UserStateJson
 import com.tomato.clock.ui.components.GlassSurface
 import com.tomato.clock.ui.components.InkHairline
@@ -93,13 +106,24 @@ fun DashboardScreen(
             budgetRepository = container.budgetContainer.budgetRepository,
             todoRepository = container.pomodoroContainer.todoRepository,
             now = { System.currentTimeMillis() },
-            reportRepository = container.studyContainer.studyReportRepository
+            reportRepository = container.studyContainer.studyReportRepository,
+            appUsageProvider = AndroidAppUsageProvider(context.applicationContext)
         )
     }
     val data by vm.data.collectAsState()
     val isMonth by vm.isMonth.collectAsState()
     // 0.4.10：实时用户画像（StateUpdater 每次专注/完成待办后落库，这里 Room 观察刷新）
     val userProfile by container.studyContainer.userStateRepository.observe().collectAsState(initial = null)
+
+    // 0.4.48：每次回到看板重新查一次前台应用使用时长（含从系统授权页返回后立即刷新）
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) vm.refreshAppUsage()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Column(modifier = Modifier.fillMaxSize()) {
         InkTopbar(title = "数据看板", trailing = {
@@ -153,6 +177,14 @@ fun DashboardScreen(
             }
 
             FocusDurationSection(data, isMonth)
+
+            // 0.4.48：前台应用使用时长（今天 / 本周 / 本月）
+            AppUsageSection(
+                snapshot = data.appUsage,
+                onOpenUsageAccess = {
+                    runCatching { context.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
+                }
+            )
 
             TodayFocusTimelineSection(data.todayTimeline)
 
@@ -289,6 +321,117 @@ private fun ReportDigestSection(latest: ReportBrief?, recent: List<ReportBrief>,
                 }
             }
         }
+    }
+}
+
+/** 0.4.48：今天 / 本周 / 本月 前台应用使用时长（按应用排行 + 占比条） */
+@Composable
+private fun AppUsageSection(snapshot: AppUsageSnapshot, onOpenUsageAccess: () -> Unit) {
+    var rangeIndex by rememberSaveable { mutableIntStateOf(0) }
+    val range = when (rangeIndex) {
+        0 -> AppUsageRange.TODAY
+        1 -> AppUsageRange.WEEK
+        else -> AppUsageRange.MONTH
+    }
+    val items = snapshot.listFor(range)
+    val total = items.sumOf { it.foregroundMillis }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        InkSectionHead(
+            title = "前台应用使用时长",
+            trailing = {
+                if (snapshot.hasPermission) {
+                    Text(
+                        text = "${range.label}合计 ${formatUsageDuration(total)}",
+                        fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        )
+        InkSegmented(
+            options = AppUsageRange.values().map { it.label },
+            selected = rangeIndex,
+            onSelect = { rangeIndex = it }
+        )
+        when {
+            !snapshot.hasPermission -> {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "尚未授予「使用情况访问权限」，无法读取前台应用使用时长。授权后回到本页会自动刷新。",
+                        fontSize = 13.sp, lineHeight = 20.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(shape = InkButtonShape, onClick = onOpenUsageAccess) {
+                        Text("去授权使用情况访问", fontSize = 13.sp, color = MaterialTheme.colorScheme.onBackground)
+                    }
+                }
+            }
+            items.isEmpty() -> {
+                Text(
+                    text = if (range == AppUsageRange.TODAY) "今天还没有记录到前台应用使用（至少使用 1 分钟才会出现）"
+                    else "${range.label}还没有记录到前台应用使用",
+                    fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 12.dp)
+                )
+            }
+            else -> {
+                val topMillis = items.first().foregroundMillis.coerceAtLeast(1L)
+                items.forEach { item ->
+                    AppUsageRow(item = item, totalMillis = total, topMillis = topMillis)
+                }
+                Text(
+                    text = "统计不含习刻自身与桌面/系统界面；数据来自系统使用情况访问，只在本地汇总。",
+                    fontSize = 11.sp, lineHeight = 17.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppUsageRow(item: AppUsageItem, totalMillis: Long, topMillis: Long) {
+    val share = if (totalMillis > 0) (item.foregroundMillis * 100 / totalMillis).toInt() else 0
+    val fraction = (item.foregroundMillis.toFloat() / topMillis).coerceIn(0f, 1f)
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = item.label,
+                fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${formatUsageDuration(item.foregroundMillis)} · ${share}%",
+                fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Box(
+            Modifier.fillMaxWidth().height(4.dp)
+                .background(MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(50))
+        ) {
+            Box(
+                Modifier.fillMaxWidth(fraction).height(4.dp)
+                    .background(InkTone.Accent, RoundedCornerShape(50))
+            )
+        }
+    }
+}
+
+/** 时长格式化：<1 分钟 / 45分钟 / 1小时5分 / 12小时 */
+private fun formatUsageDuration(millis: Long): String {
+    val totalMinutes = millis / 60_000L
+    if (totalMinutes <= 0L) return "不足1分钟"
+    val hours = totalMinutes / 60L
+    val minutes = totalMinutes % 60L
+    return when {
+        hours > 0L && minutes > 0L -> "${hours}小时${minutes}分"
+        hours > 0L -> "${hours}小时"
+        else -> "${minutes}分钟"
     }
 }
 

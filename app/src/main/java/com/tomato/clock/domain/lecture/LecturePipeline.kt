@@ -272,16 +272,39 @@ class LecturePipeline(
                     maxTokens = 1400,
                     profile = AiTaskProfile.REASONING
                 )
-                val normalizedObj = when (val r = withProgress(
+                var normalizeOutcome = withProgress(
                     stage,
                     "正在请 AI 重写题目并独立求解",
                     "模型：$modelLabel",
                     onEvent
-                ) { requestJson(normalizeRequest, "题目重写失败", normalizeTimeoutMs, inherited) }) {
-                    is JsonOutcome.Ok -> r.obj
+                ) { requestJson(normalizeRequest, "题目重写失败", normalizeTimeoutMs, inherited, task = "normalize") }
+                if (normalizeOutcome is JsonOutcome.Ok && normalizeOutcome.obj.str("normalizedText").isBlank()) {
+                    // 0.4.47：schema 校验失败 → 把原始输出与具体缺字段错误带回去重试一次（温度更低）
+                    val issues = listOf("缺少非空字段 normalizedText（完整规范的题干）")
+                    val rawOut = normalizeOutcome.raw.ifBlank { normalizeOutcome.obj.toString() }
+                    activity(
+                        LectureStage.NORMALIZE,
+                        "规范题缺少题干，带错误反馈重试",
+                        "缺少 normalizedText 字段 · 第 2 次尝试"
+                    )
+                    normalizeOutcome = withProgress(
+                        stage,
+                        "正在按反馈修正规范题",
+                        "缺少 normalizedText 字段，重试第 2 次",
+                        onEvent
+                    ) {
+                        requestJson(
+                            normalizeRequest, "题目重写失败", normalizeTimeoutMs, inherited,
+                            task = "normalize_retry",
+                            extraMessages = feedbackMessages(rawOut, issues)
+                        )
+                    }
+                }
+                val normalizedObj = when (normalizeOutcome) {
+                    is JsonOutcome.Ok -> normalizeOutcome.obj
                     is JsonOutcome.Err -> {
-                        activity(LectureStage.NORMALIZE, "规范题失败", r.message.take(160), failed = true)
-                        return fail(stage, r.message, onEvent)
+                        activity(LectureStage.NORMALIZE, "规范题失败", normalizeOutcome.message.take(160), failed = true)
+                        return fail(stage, normalizeOutcome.message, onEvent)
                     }
                 }
                 val normalizedText = normalizedObj.str("normalizedText")
@@ -483,15 +506,21 @@ class LecturePipeline(
                 var firstSteps: List<LectureStep> = emptyList()
                 var firstError = ""
                 var attempt = 0
+                var feedbackRaw = ""
+                var feedbackIssues: List<String> = emptyList()
                 // 0.4.17：首段返回步骤不足时自动重试一次（明确的补全要求），减少偶发解析缺步直接失败
                 while (attempt < 2 && firstSteps.size < 3) {
                     val ask = baseAsk + if (attempt > 0) {
                         "\n\n【重试】上一次返回的有效 steps 不足 3 步或格式不合格。请严格只返回 JSON：outline 至少 3 条、steps 至少 3 步，每步的 title 与 narration 都不能为空，narration 为 60–140 字口语讲解。"
                     } else ""
+                    val promptMessages = buildList {
+                        add(ChatMessage(ChatRole.USER, ChatContent.Text(preparePrompt(problem, sources, input.conversationContext, personalNotes) + ask)))
+                        if (attempt > 0 && feedbackRaw.isNotBlank() && feedbackIssues.isNotEmpty()) {
+                            addAll(feedbackMessages(feedbackRaw, feedbackIssues))
+                        }
+                    }
                     val firstRequest = ChatRequest(
-                        messages = listOf(
-                            ChatMessage(ChatRole.USER, ChatContent.Text(preparePrompt(problem, sources, input.conversationContext, personalNotes) + ask))
-                        ),
+                        messages = promptMessages,
                         jsonMode = true,
                         temperature = 0.35,
                         maxTokens = 3200,
@@ -502,29 +531,38 @@ class LecturePipeline(
                         if (attempt == 0) "提交备课请求：整课大纲 + 前 3 步分镜" else "重试备课请求（补全前 3 步与大纲）",
                         "模型：$modelLabel" + if (attempt > 0) " · 第 2 次尝试" else ""
                     )
-                    val obj = when (val r = withProgress(
+                    when (val r = withProgress(
                         stage,
                         "正在生成整课大纲与前 3 步分镜",
                         "模型：$modelLabel" + if (attempt > 0) " · 重试第 2 次" else "",
                         onEvent
-                    ) { requestJson(firstRequest, "备课失败", prepareTimeoutMs, inherited) }) {
-                        is JsonOutcome.Ok -> r.obj
+                    ) { requestJson(firstRequest, "备课失败", prepareTimeoutMs, inherited, task = "prepare") }) {
+                        is JsonOutcome.Ok -> {
+                            planObj = r.obj
+                            firstSteps = parseSteps(r.obj.array("steps"))
+                            if (firstSteps.size < 3) {
+                                // 0.4.47：schema 校验失败——记录原始输出与具体问题，下一轮带反馈重试
+                                feedbackRaw = r.raw.ifBlank { r.obj.toString() }
+                                feedbackIssues = buildList {
+                                    add("steps 有效步骤不足 3 步（当前 ${firstSteps.size} 步），每步 title、narration 都不能为空")
+                                    val outlineCount = parseOutline(r.obj.array("outline")).size
+                                    if (outlineCount < 3) add("outline 不足 3 条（当前 $outlineCount 条）")
+                                }
+                                activity(
+                                    LectureStage.PREPARE,
+                                    "首段有效步骤不足（${firstSteps.size} 步）",
+                                    if (attempt == 0) "自动重试一次" else "重试后仍不足",
+                                    failed = attempt > 0
+                                )
+                            }
+                        }
                         is JsonOutcome.Err -> {
                             firstError = r.message
-                            activity(LectureStage.PREPARE, "备课请求失败", r.message.take(160), failed = true)
-                            null
-                        }
-                    }
-                    if (obj != null) {
-                        planObj = obj
-                        firstSteps = parseSteps(obj.array("steps"))
-                        if (firstSteps.size < 3) {
-                            activity(
-                                LectureStage.PREPARE,
-                                "首段有效步骤不足（${firstSteps.size} 步）",
-                                if (attempt == 0) "自动重试一次" else "重试后仍不足",
-                                failed = attempt > 0
+                            feedbackRaw = r.raw
+                            feedbackIssues = listOf(
+                                "上一次输出无法解析为合法 JSON（${r.errorKind.ifBlank { "unknown" }}）"
                             )
+                            activity(LectureStage.PREPARE, "备课请求失败", r.message.take(160), failed = true)
                         }
                     }
                     attempt++
@@ -598,6 +636,8 @@ class LecturePipeline(
                 var accepted: List<LectureStep> = emptyList()
                 var continueError = ""
                 var continueAttempt = 0
+                var continueFeedbackRaw = ""
+                var continueFeedbackIssues: List<String> = emptyList()
                 // 0.4.17：续写偶发失败 / 空步骤时自动重试一次，不让已可播放的课停在半截
                 while (continueAttempt < 2 && accepted.isEmpty()) {
                     activity(
@@ -605,28 +645,38 @@ class LecturePipeline(
                         "续写第 $fromStep–$toStep 步分镜",
                         "已写 ${lesson.steps.size}/${cp.outline.size} 步" + if (continueAttempt > 0) " · 第 2 次尝试" else ""
                     )
-                    val obj = when (val r = withProgress(
+                    val request = if (continueAttempt > 0 && continueFeedbackRaw.isNotBlank() && continueFeedbackIssues.isNotEmpty()) {
+                        continueRequest.copy(messages = continueRequest.messages + feedbackMessages(continueFeedbackRaw, continueFeedbackIssues))
+                    } else continueRequest
+                    when (val r = withProgress(
                         stage,
                         "正在续写第 $fromStep–$toStep 步分镜",
                         "已写 ${lesson.steps.size} 步，可边听边等",
                         onEvent
-                    ) { requestJson(continueRequest, "续写分镜失败", prepareTimeoutMs, inherited) }) {
-                        is JsonOutcome.Ok -> r.obj
+                    ) { requestJson(request, "续写分镜失败", prepareTimeoutMs, inherited, task = "continue") }) {
+                        is JsonOutcome.Ok -> {
+                            accepted = parseSteps(r.obj.array("steps")).take(batch.size)
+                            if (accepted.isEmpty()) {
+                                continueFeedbackRaw = r.raw.ifBlank { r.obj.toString() }
+                                continueFeedbackIssues = listOf(
+                                    "steps 为空或每步缺少非空的 title / narration；本段必须返回 ${batch.size} 步，标题依次为：" +
+                                        batch.joinToString("、")
+                                )
+                                activity(
+                                    LectureStage.PREPARE,
+                                    "续写未返回有效步骤",
+                                    if (continueAttempt == 0) "自动重试一次" else "重试后仍为空",
+                                    failed = continueAttempt > 0
+                                )
+                            }
+                        }
                         is JsonOutcome.Err -> {
                             continueError = r.message
-                            activity(LectureStage.PREPARE, "续写请求失败", r.message.take(160), failed = true)
-                            null
-                        }
-                    }
-                    if (obj != null) {
-                        accepted = parseSteps(obj.array("steps")).take(batch.size)
-                        if (accepted.isEmpty()) {
-                            activity(
-                                LectureStage.PREPARE,
-                                "续写未返回有效步骤",
-                                if (continueAttempt == 0) "自动重试一次" else "重试后仍为空",
-                                failed = continueAttempt > 0
+                            continueFeedbackRaw = r.raw
+                            continueFeedbackIssues = listOf(
+                                "上一次输出无法解析为合法 JSON（${r.errorKind.ifBlank { "unknown" }}）"
                             )
+                            activity(LectureStage.PREPARE, "续写请求失败", r.message.take(160), failed = true)
                         }
                     }
                     continueAttempt++
@@ -673,8 +723,18 @@ class LecturePipeline(
     // ------------------------------------------------------------------
 
     private sealed interface JsonOutcome {
-        data class Ok(val obj: JsonObject) : JsonOutcome
-        data class Err(val message: String) : JsonOutcome
+        data class Ok(
+            val obj: JsonObject,
+            val raw: String = "",
+            val repaired: Boolean = false,
+            val repairs: List<String> = emptyList()
+        ) : JsonOutcome
+
+        data class Err(
+            val message: String,
+            val raw: String = "",
+            val errorKind: String = ""
+        ) : JsonOutcome
     }
 
     /** timeoutMs <= 0 时按不限时执行，便于既有调用与测试保持原语义 */
@@ -714,23 +774,24 @@ class LecturePipeline(
     ): ReadAttempt = when (val first = callReadModel(imageBase64Jpeg, hint, model, subjectHint, jsonMode = true, maxTokens = 2400)) {
         is AiResult.Failure -> ReadAttempt.Failed(first.describe())
         is AiResult.Success -> {
-            val parsed = parseReadJson(first.data.content)
-            when {
-                parsed != null -> ReadAttempt.Ok(parsed.text, parsed.unsure)
-                first.data.finishReason.equals("length", ignoreCase = true) -> {
-                    when (val retry = callReadModel(imageBase64Jpeg, hint, model, subjectHint, jsonMode = false, maxTokens = 3600)) {
-                        is AiResult.Failure -> ReadAttempt.Failed(retry.describe())
-                        is AiResult.Success -> {
-                            if (retry.data.finishReason.equals("length", ignoreCase = true)) {
-                                ReadAttempt.Failed("识别输出被截断：题面较长，请调大该模型的输出上限，或改用 OCR 模型重试")
-                            } else {
-                                val t = cleanRecognizedText(retry.data.content)
-                                if (t.isEmpty()) ReadAttempt.Failed("多模态模型未识别出文字") else ReadAttempt.Ok(t)
-                            }
+            // 0.4.47：finish_reason=length 说明输出被截断，即使修复器能把括号补全，也不能把半截题面当完整题
+            if (first.data.finishReason.equals("length", ignoreCase = true)) {
+                when (val retry = callReadModel(imageBase64Jpeg, hint, model, subjectHint, jsonMode = false, maxTokens = 3600)) {
+                    is AiResult.Failure -> ReadAttempt.Failed(retry.describe())
+                    is AiResult.Success -> {
+                        if (retry.data.finishReason.equals("length", ignoreCase = true)) {
+                            ReadAttempt.Failed("识别输出被截断：题面较长，请调大该模型的输出上限，或改用 OCR 模型重试")
+                        } else {
+                            val t = cleanRecognizedText(retry.data.content)
+                            if (t.isEmpty()) ReadAttempt.Failed("多模态模型未识别出文字") else ReadAttempt.Ok(t)
                         }
                     }
                 }
-                else -> {
+            } else {
+                val parsed = parseReadJson(first.data.content)
+                if (parsed != null) {
+                    ReadAttempt.Ok(parsed.text, parsed.unsure)
+                } else {
                     // JSON 解析失败但输出完整：退回纯文本清洗，保证老模型也能用
                     val plain = cleanRecognizedText(first.data.content)
                     if (plain.isEmpty()) ReadAttempt.Failed("多模态模型未识别出文字") else ReadAttempt.Ok(plain)
@@ -769,14 +830,12 @@ class LecturePipeline(
 
     private data class ParsedRead(val text: String, val unsure: List<String>)
 
-    /** 解析读题 JSON；容忍模型包代码围栏、前后带解释文字的情况。 */
+    /** 解析读题 JSON；0.4.47 起走统一抽取 + 轻量修复防线。 */
     private fun parseReadJson(raw: String): ParsedRead? {
-        val start = raw.indexOf('{')
-        val end = raw.lastIndexOf('}')
-        if (start < 0 || end <= start) return null
-        val obj = runCatching {
-            readJson.parseToJsonElement(raw.substring(start, end + 1)) as? JsonObject
-        }.getOrNull() ?: return null
+        val obj = when (val parsed = com.tomato.clock.ai.JsonResilience.parseObject(raw)) {
+            is com.tomato.clock.ai.JsonResilience.Result.Ok -> parsed.obj
+            is com.tomato.clock.ai.JsonResilience.Result.Failed -> return null
+        }
         fun str(key: String): String = (obj[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
         val text = str("text")
         if (text.isBlank()) return null
@@ -1009,15 +1068,66 @@ class LecturePipeline(
         return listOf("不支持图片", "图片输入", "无效图片", "image", "vision", "multimodal", "modality").any { m.contains(it) }
     }
 
+    /**
+     * 0.4.47：结构化 JSON 请求的完整防线。
+     *  1) JSON Mode（response_format=json_object）为主路径；
+     *  2) 解析失败 → [JsonResilience] 抽取 + 轻量修复；
+     *  3) 仍失败 → 关闭 json_object 的纯文本回退 + 抽取修复；
+     *  4) 仍失败 → 带「原始输出 + 错误类型」的反馈重试（最多 2 次，降低温度）；
+     *  5) 仍失败 → 完整记录失败样本（任务/模型/错误类型/原始输出），返回 Err 由调用方降级。
+     *
+     * @param task 日志里的任务标识（normalize / prepare / continue / followUp ...）
+     * @param extraMessages 调用方做 schema 校验失败时追加的反馈消息（会同时降低温度）
+     */
     private suspend fun requestJson(
         request: ChatRequest,
         prefix: String,
         timeoutMs: Long = 0L,
-        model: com.tomato.clock.ai.AiModelSelection? = null
+        model: com.tomato.clock.ai.AiModelSelection? = null,
+        task: String = prefix,
+        extraMessages: List<ChatMessage> = emptyList()
     ): JsonOutcome {
         val timeoutMessage = prefix + "：AI 响应超时（" + (timeoutMs / 1000) + " 秒），请重试或换一个更快的模型"
         // 讲题固定继承原对话模型：每个阶段都带同一个局部快照，和之后全局模型选择无关。
-        val bound = if (model != null) request.copy(modelSelection = model) else request
+        val base = if (model != null) request.copy(modelSelection = model) else request
+        val bound = if (extraMessages.isEmpty()) base else base.copy(
+            messages = base.messages + extraMessages,
+            temperature = (base.temperature - 0.15).coerceAtLeast(0.0)
+        )
+        val modelLabel = model?.model?.takeIf { it.isNotBlank() }
+            ?: runCatching { aiClient.currentModelName() }.getOrDefault("").ifBlank { "自动" }
+
+        var lastRaw = ""
+        var lastKind = ""
+        var lastDetail = ""
+
+        fun accept(raw: String, source: String): JsonOutcome? {
+            when (val parsed = com.tomato.clock.ai.JsonResilience.parseObject(raw)) {
+                is com.tomato.clock.ai.JsonResilience.Result.Ok -> {
+                    if (parsed.repaired) {
+                        com.tomato.clock.ai.AiJsonLog.record(
+                            task, modelLabel,
+                            parsed.repairs.joinToString("+").ifBlank { "repaired" },
+                            "抽取修复后解析成功（$source）", raw
+                        )
+                    }
+                    return JsonOutcome.Ok(parsed.obj, raw, parsed.repaired, parsed.repairs)
+                }
+                is com.tomato.clock.ai.JsonResilience.Result.Failed -> {
+                    if (raw.isNotBlank()) {
+                        lastRaw = raw
+                        lastKind = parsed.kind.label
+                        lastDetail = parsed.message
+                    } else {
+                        lastKind = com.tomato.clock.ai.JsonResilience.ErrorKind.EMPTY.label
+                        lastDetail = parsed.message
+                    }
+                }
+            }
+            return null
+        }
+
+        // 1) JSON Mode 主路径
         val first = try {
             withDeadline(timeoutMs) { aiClient.completeJsonObject(bound) }
         } catch (_: TimeoutCancellationException) {
@@ -1025,12 +1135,13 @@ class LecturePipeline(
         } catch (t: Throwable) {
             AiResult.Failure.Network(t)
         }
-        if (first is AiResult.Success) return JsonOutcome.Ok(first.data)
-        if (first is AiResult.Failure.Parse) {
-            // 个别网关返回带围栏/前后说明的 JSON，先尝试直接从原始内容抽取
-            extractJsonObject(first.raw)?.let { return JsonOutcome.Ok(it) }
+        when (first) {
+            is AiResult.Success -> return JsonOutcome.Ok(first.data, first.data.toString())
+            is AiResult.Failure.Parse -> accept(first.raw, "jsonMode")?.let { return it }
+            is AiResult.Failure -> Unit
         }
-        // 部分中转/推理模型不支持 json_object，或只回自然语言；回退纯文本 complete 再抽取 JSON
+
+        // 2) 纯文本回退：部分中转/推理模型不支持 json_object
         val retry = try {
             withDeadline(timeoutMs) { aiClient.complete(bound.copy(jsonMode = false)) }
         } catch (_: TimeoutCancellationException) {
@@ -1038,20 +1149,95 @@ class LecturePipeline(
         } catch (t: Throwable) {
             AiResult.Failure.Network(t)
         }
-        return when (retry) {
-            is AiResult.Success -> {
-                val content = retry.data.content
-                val obj = extractJsonObject(content)
-                if (obj != null) {
-                    JsonOutcome.Ok(obj)
-                } else {
-                    JsonOutcome.Err(
-                        prefix + "：" + if (content.isBlank()) "AI 返回内容为空" else "AI 返回内容不是合法 JSON"
-                    )
+        when (retry) {
+            is AiResult.Success -> accept(retry.data.content, "plain")?.let { return it }
+            is AiResult.Failure -> {
+                // 首次不是解析失败（网络/鉴权/额度等）时，沿用原有错误语义
+                if (first !is AiResult.Failure.Parse) {
+                    return JsonOutcome.Err(prefix + "：" + retry.describe(), lastRaw, lastKind)
                 }
             }
-            is AiResult.Failure -> JsonOutcome.Err(prefix + "：" + retry.describe())
         }
+        if (lastRaw.isBlank() && lastKind != com.tomato.clock.ai.JsonResilience.ErrorKind.EMPTY.label) {
+            return JsonOutcome.Err(
+                prefix + "：" + if (retry is AiResult.Failure) retry.describe() else "AI 返回内容为空",
+                lastRaw, lastKind
+            )
+        }
+
+        // 3) 带错误反馈的重试：把原始输出与错误类型一起塞回下一轮，温度更低，最多 2 次
+        var feedbackRaw = lastRaw
+        var feedbackKind = lastKind.ifBlank { com.tomato.clock.ai.JsonResilience.classify(lastRaw).label }
+        for (attempt in 1..2) {
+            val fixRequest = bound.copy(
+                messages = bound.messages +
+                    ChatMessage(ChatRole.ASSISTANT, ChatContent.Text(feedbackRaw.take(4000))) +
+                    ChatMessage(
+                        ChatRole.USER,
+                        ChatContent.Text(
+                            "你上一次的输出无法解析为合法 JSON（错误类型：$feedbackKind）。原始输出如下：\n" +
+                                feedbackRaw.take(4000) +
+                                "\n\n请只输出修正后的合法 JSON 对象，不要任何解释文字，不要 Markdown 代码围栏，不要调用任何工具。"
+                        )
+                    ),
+                jsonMode = false,
+                temperature = (bound.temperature - 0.2).coerceAtLeast(0.0)
+            )
+            val fixed = try {
+                withDeadline(timeoutMs) { aiClient.complete(fixRequest) }
+            } catch (_: TimeoutCancellationException) {
+                return JsonOutcome.Err(timeoutMessage)
+            } catch (t: Throwable) {
+                AiResult.Failure.Network(t)
+            }
+            if (fixed is AiResult.Success) {
+                val text = fixed.data.content
+                accept(text, "feedback#$attempt")?.let { return it }
+                if (text.isNotBlank()) {
+                    feedbackRaw = text
+                    feedbackKind = lastKind
+                }
+            } else if (fixed is AiResult.Failure) {
+                com.tomato.clock.ai.AiJsonLog.record(
+                    task, modelLabel,
+                    feedbackKind.ifBlank { "parse" },
+                    "反馈重试请求失败：" + fixed.describe(), feedbackRaw
+                )
+                break
+            }
+        }
+
+        // 4) 降级记录：原始输出完整落盘，标注任务/模型/错误类型/已降级
+        val kind = lastKind.ifBlank { com.tomato.clock.ai.JsonResilience.classify(lastRaw).label }
+        com.tomato.clock.ai.AiJsonLog.record(
+            task, modelLabel, kind,
+            "抽取修复与反馈重试均失败，由调用方降级：" + lastDetail, lastRaw,
+            degraded = true
+        )
+        val msg = prefix + "：" + when {
+            lastRaw.isBlank() -> "AI 返回内容为空"
+            else -> "AI 返回内容不是合法 JSON（$kind）"
+        }
+        return JsonOutcome.Err(msg, lastRaw, kind)
+    }
+
+    /**
+     * 0.4.47：schema 校验失败时的反馈消息——把原始输出 + 具体问题塞回下一轮，
+     * 明确要求「只输出修正后的合法 JSON」，避免整段重新生成浪费 token。
+     */
+    private fun feedbackMessages(raw: String, issues: List<String>): List<ChatMessage> {
+        if (raw.isBlank() || issues.isEmpty()) return emptyList()
+        return listOf(
+            ChatMessage(ChatRole.ASSISTANT, ChatContent.Text(raw.take(5000))),
+            ChatMessage(
+                ChatRole.USER,
+                ChatContent.Text(
+                    "上一次输出未通过校验，具体问题：\n" +
+                        issues.joinToString("\n") { "- $it" } +
+                        "\n请只输出修正后的完整合法 JSON 对象，不要任何解释文字，不要 Markdown 代码围栏，不要调用任何工具。"
+                )
+            )
+        )
     }
 
     private fun fail(
@@ -1074,7 +1260,8 @@ class LecturePipeline(
             appendLine()
             if (conversationContext.isNotBlank()) {
                 appendLine("【同一 AI 对话的上文（仅帮助理解指代与背景；题目以【学生题目】为准）】")
-                appendLine(conversationContext.take(6000))
+                // 0.4.47：上下文做减法（6000 → 2500 字），减少 token 占用与输出格式错乱诱因
+                appendLine(conversationContext.take(2500))
                 appendLine()
             }
             appendLine("【学生题目】")
@@ -1092,7 +1279,7 @@ class LecturePipeline(
             appendLine("6. 拟一个简洁标题（不超过 18 个字），判断难度（基础 / 中等 / 较难）与学科。")
             appendLine("7. 给出 2 种解法思路 approaches（若确实只有一种自然解法可只给 1 种）：name 解法名（如「配方法」「求导法」）、idea 一句话核心思路、keySteps 3–5 个关键步骤、caution 一句话易错点。把最适合学生、最稳妥的解法放在第一位作为主推解法；不同解法必须都能得到同一个正确答案。")
             appendLine()
-            appendLine("【输出格式】只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要任何解释文字：")
+            appendLine("【输出格式｜硬性约束】只输出一个合法 JSON 对象；禁止输出任何解释文字、思考过程或 Markdown 代码围栏（```）；字段名必须与下方示例完全一致，不要增删字段名：")
             appendLine("""{"title":"简洁标题","subject":"高中数学","normalizedText":"完整规范的题干（纯文本，不含答案）","knowledgePoints":["知识点1","知识点2"],"answer":"最终答案","keyMethod":"关键方法","difficulty":"中等","approaches":[{"name":"配方法","idea":"化成顶点式看最值","keySteps":["配方","找顶点","比较端点"],"caution":"别漏端点"}]}""")
         }
     }
@@ -1128,7 +1315,8 @@ class LecturePipeline(
             appendLine()
             if (conversationContext.isNotBlank()) {
                 appendLine("【同一 AI 对话的上文（学生在此前聊过的内容与当前空间资料；与本次讲题共享，勿提出已知信息）】")
-                appendLine(conversationContext.take(6000))
+                // 0.4.47：上下文做减法（6000 → 2500 字），单次输出更稳、响应更快
+                appendLine(conversationContext.take(2500))
                 appendLine()
             }
             appendLine("【联网检索资料（供备课参考）】")
@@ -1187,7 +1375,7 @@ class LecturePipeline(
             appendLine("22. warmups：正式讲解前的「先想一想」启发式提问，给 1–2 道（优先 2 道），不要直接泄露答案或完整推导。每题：question 引导性问题（如「2x 表示什么？」「怎样抵消左边的 3？」）、options 3–4 个选项、answerIndex 正确答案下标（从 0 开始）、hint 一句话思考方向、reference 一句话参考思路。没有把握可给空数组。")
             appendLine("23. teachBack：课后「换我来讲」脚手架。startLine 是 AI 写给学生的初始步骤（如「2x = 8」），steps 是学生需要自己补全的 3–5 个关键步骤（每项一句话要点，如「两边同时减 3」「两边同时除以 2」「代入检验」），closing 是最终结论。")
             appendLine()
-            appendLine("【输出格式】只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要解释文字，不要调用任何工具：")
+            appendLine("【输出格式｜硬性约束】只输出一个合法 JSON 对象；禁止输出任何解释文字、思考过程或 Markdown 代码围栏（```）；禁止调用任何工具；字段名必须与下方示例完全一致：")
             appendLine("""{"title":"微课标题","scene":{"dim":2,"points":[],"lines":[]},"outline":[{"title":"步骤标题","seconds":20}],"steps":[{"title":"...","narration":"...","board":"...","formula":"...","estimatedSeconds":20,"keyPoint":"...","cues":[{"say":"...","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}],"quickChecks":[{"question":"...","options":["A","B","C","D"],"answerIndex":0,"explanation":"..."}],"variant":{"question":"...","answer":"...","hint":"...","explanation":"..."},"warmups":[{"question":"...","options":["A","B","C"],"answerIndex":0,"hint":"...","reference":"..."}],"teachBack":{"startLine":"2x = 8","steps":["两边同时减 3","两边同时除以 2","代入检验"],"closing":"x = 4"}}""")
         }
     }
@@ -1212,7 +1400,8 @@ class LecturePipeline(
             appendLine("【关键方法】" + problem.keyMethod.take(300))
             if (conversationContext.isNotBlank()) {
                 appendLine("【同一对话上文（仅辅助衔接，不要重复已说过的内容）】")
-                appendLine(conversationContext.take(2000))
+                // 0.4.47：续写上下文进一步压缩到 1200 字
+                appendLine(conversationContext.take(1200))
             }
             appendLine("【整课大纲】")
             lesson.outline.forEachIndexed { i, item -> appendLine((i + 1).toString() + ". " + item.title + "（约 " + item.seconds + " 秒）") }
@@ -1230,7 +1419,7 @@ class LecturePipeline(
             appendLine("3. narration 用自然口语中文，不出现 Markdown/LaTeX；公式用中文读法。board 可用 Markdown 和 $ 行内公式。")
             appendLine("4. cues 的 ops 只能引用原 scene 已有的 id 或前文已经构造出的 id，不能重定义坐标；focus 用同一对象 id。沿用上一段教学语气。")
             appendLine("5. 最后一步必须是收束/总结；若本次包含大纲最后一步，要明确回到题目给出结论并提炼方法。")
-            appendLine("6. 只返回一个合法 JSON 对象，不要围栏、不要解释、不要调用工具。格式：")
+            appendLine("6. 【硬性约束】只返回一个合法 JSON 对象；禁止围栏（```）、禁止解释文字、禁止调用工具；字段名与下方示例一致。格式：")
             appendLine("""{"steps":[{"title":"","narration":"","board":"","formula":"","estimatedSeconds":20,"keyPoint":"","cues":[{"say":"","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}]}""")
         }
     }
@@ -1435,7 +1624,7 @@ class LecturePipeline(
             maxTokens = 1200,
             profile = AiTaskProfile.FAST
         )
-        return when (val out = requestJson(request, "答疑失败", 35_000L, model)) {
+        return when (val out = requestJson(request, "答疑失败", 35_000L, model, task = "followUp")) {
             is JsonOutcome.Ok -> {
                 val say = runCatching { out.obj.str("say") }.getOrNull().orEmpty().trim()
                 val board = runCatching { out.obj.str("board") }.getOrNull().orEmpty().trim()
@@ -1469,7 +1658,7 @@ class LecturePipeline(
             maxTokens = 1400,
             profile = AiTaskProfile.REASONING
         )
-        return when (val out = requestJson(request, "变式题生成失败", 45_000L, model)) {
+        return when (val out = requestJson(request, "变式题生成失败", 45_000L, model, task = "variant")) {
             is JsonOutcome.Ok -> {
                 val v = parseVariant(out.obj)
                 if (v == null) Result.failure(IllegalStateException("AI 返回的变式题不完整"))
@@ -1513,7 +1702,7 @@ class LecturePipeline(
             maxTokens = 700,
             profile = AiTaskProfile.FAST
         )
-        return when (val out = requestJson(request, "换我来讲判定失败", 30_000L, model)) {
+        return when (val out = requestJson(request, "换我来讲判定失败", 30_000L, model, task = "teachBackJudge")) {
             is JsonOutcome.Ok -> {
                 val ok = runCatching { out.obj.str("ok").lowercase() == "true" || out.obj.toString().contains("\"ok\":true") }
                     .getOrDefault(false)
@@ -1552,7 +1741,7 @@ class LecturePipeline(
             maxTokens = 1200,
             profile = AiTaskProfile.FAST
         )
-        return when (val out = requestJson(request, "生成我的讲解失败", 35_000L, model)) {
+        return when (val out = requestJson(request, "生成我的讲解失败", 35_000L, model, task = "teachBackCompose")) {
             is JsonOutcome.Ok -> {
                 val paragraphs = runCatching { out.obj.strList("paragraphs").map { it.trim() }.filter { it.isNotEmpty() } }
                     .getOrNull().orEmpty()
@@ -1721,41 +1910,8 @@ class LecturePipeline(
         }.take(12)
 
     // ------------------------------------------------------------------
-    // JSON 容错抽取 + JsonObject 读取小工具
+    // JsonObject 读取小工具（JSON 抽取/修复统一由 JsonResilience 负责）
     // ------------------------------------------------------------------
-
-    /** 剥代码围栏 / 前后说明文字，取首个 { 到末个 }；再退一步兼容数组与裸值。 */
-    private fun extractJsonObject(raw: String): JsonObject? {
-        val s = raw.trim().removePrefix("\uFEFF").trim()
-        if (s.isEmpty()) return null
-        val candidates = ArrayList<String>()
-        candidates += s
-        if (s.contains("```")) {
-            val afterFence = s.substringAfter("```")
-            val fenced = afterFence.substringBefore("```").trim()
-            val noLang = fenced.substringAfter('\n', fenced).trim()
-            candidates += fenced
-            candidates += noLang
-        }
-        val first = s.indexOf('{')
-        val last = s.lastIndexOf('}')
-        if (first >= 0 && last > first) candidates += s.substring(first, last + 1)
-        val aFirst = s.indexOf('[')
-        val aLast = s.lastIndexOf(']')
-        if (aFirst >= 0 && aLast > aFirst) candidates += s.substring(aFirst, aLast + 1)
-        for (candidate in candidates) {
-            try {
-                when (val el = Json.parseToJsonElement(candidate.trim())) {
-                    is JsonObject -> return el
-                    is JsonArray -> return JsonObject(mapOf("value" to el))
-                    else -> Unit
-                }
-            } catch (_: Throwable) {
-                // 尝试下一个候选
-            }
-        }
-        return null
-    }
 
     private fun JsonObject.str(key: String): String {
         val p = this[key] as? JsonPrimitive ?: return ""

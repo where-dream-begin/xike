@@ -726,31 +726,14 @@ class AiClientImpl(
     }
 
     /**
-     * 2026-12-27 解析容错：模型偶尔会用 ```json 围栏或前后加解释文字，
-     * 先直接解析，失败再抽取首个 { 到末个 } 之间的片段重试。
+     * 2026-12-27 解析容错；0.4.47 起统一走 [JsonResilience]：
+     * 抽取（去围栏/取配对括号）→ 轻量修复（尾逗号/单引号/换行/Python 字面量/截断）→ 解析。
      */
-    private fun parseJsonObject(content: String): AiResult<JsonObject> {
-        runCatching { json.parseToJsonElement(content.trim()).jsonObject }
-            .getOrNull()?.let { return AiResult.Success(it) }
-        extractJsonObjectText(content)?.let { candidate ->
-            runCatching { json.parseToJsonElement(candidate).jsonObject }
-                .getOrNull()?.let { return AiResult.Success(it) }
+    private fun parseJsonObject(content: String): AiResult<JsonObject> =
+        when (val r = JsonResilience.parseObject(content)) {
+            is JsonResilience.Result.Ok -> AiResult.Success(r.obj)
+            is JsonResilience.Result.Failed -> AiResult.Failure.Parse(content.take(500))
         }
-        return AiResult.Failure.Parse(content.take(500))
-    }
-
-    private fun extractJsonObjectText(raw: String): String? {
-        var s = raw.trim()
-        if (s.startsWith("```")) {
-            s = s.substringAfter("```").trim()
-            if (s.startsWith("json", ignoreCase = true)) s = s.substring(4).trim()
-        }
-        if (s.endsWith("```")) s = s.dropLast(3).trim()
-        val start = s.indexOf('{')
-        val end = s.lastIndexOf('}')
-        if (start < 0 || end <= start) return null
-        return s.substring(start, end + 1)
-    }
 
     private companion object {
         /** AUTO 档位：上下文超过该字数视为复杂任务，优先强模型 */

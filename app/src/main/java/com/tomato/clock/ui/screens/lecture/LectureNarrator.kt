@@ -46,6 +46,9 @@ class LectureNarrator(context: Context) {
 
     val voiceLabel: String get() = if (cloudAvailable) cloud.label else "系统 TTS"
 
+    /** 系统 TTS 是否已就绪（null = 仍在初始化）；供界面在挂载时补读 */
+    fun systemLastReady(): Boolean? = system.lastReady
+
     /** 合成一句；失败返回 null（播放器改用系统 TTS），连续两次失败就不再尝试云端 */
     suspend fun clip(say: String): VoiceClip? {
         clipCache[say]?.let { return it }

@@ -43,12 +43,18 @@ android {
         // 0.4.38：互动讲题升级——错答留存与原地订正、先想一想、换我来讲、图形公式联动、就地追问与全局回看
         // 0.4.39：课堂感布局——原题顶部固定锚点、延伸卡片、红笔批改动画、手写批注、拖动回放、能力热力图与错因报告
         // 0.4.40：极简讲题——备课完成页只留「开始授课」，移除动画/视频/配图；点开始进入一步一屏板书讲解界面
-        versionCode = 440
-        versionName = "0.4.40"
+        // 0.4.41：板书自动播放——逐句逐字书写 + TTS 实时朗读 + 实时字幕；讲到需要动画时自动滑上动画舞台演示再滑回
+        // 0.4.46：讲题板书朗读改为云端 TTS 优先（Edge 微软云），首句合成完成后再开始板书；失败自动回退系统 TTS；下句预取并按音频时长节奏逐字板书
+        // 0.4.47：AI JSON 稳定性（抽取→修复→校验→带错重试→降级日志）、备课上下文裁剪与纯文本降级、护眼灰度（本应用灰度 + 其他应用悬浮遮罩）
+        // 0.4.48：数据看板新增「前台应用使用时长」区块（今天 / 本周 / 本月，按应用排行 + 占比条，支持使用情况访问授权引导）
+        versionCode = 448
+        versionName = "0.4.48"
     }
 
     buildTypes {
         release {
+            // 沿用历史发布包签名（Android Debug 证书，与 v0.4.36 GitHub Release 一致），保证可直接覆盖安装
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

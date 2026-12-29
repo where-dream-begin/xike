@@ -81,6 +81,7 @@ import com.tomato.clock.ui.screens.todo.TodoListScreen
 import com.tomato.clock.ui.screens.whitelist.WhitelistScreen
 import com.tomato.clock.ui.screens.workspace.WorkspaceScreen
 import com.tomato.clock.ui.theme.TomatoTheme
+import com.tomato.clock.ui.theme.eyeCareGrayscale
 
 class MainActivity : ComponentActivity() {
 
@@ -288,7 +289,12 @@ private fun TomatoApp() {
                 "&originSubject=${Uri.encode(originSubject)}&auto=0"
         )
     }
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier.fillMaxSize().eyeCareGrayscale(
+            enabled = strictSettings.eyeCareEnabled,
+            reduceContrast = strictSettings.eyeCareReduceContrast
+        )
+    ) {
     // 2026-12-26 UI 统一：全局铺液态玻璃环境光，各页透明背景叠在其上
     LiquidGlassBackdrop(Modifier.matchParentSize())
     Scaffold(

@@ -3,6 +3,7 @@ package com.tomato.clock.domain.lecture
 import com.tomato.clock.ai.AiClient
 import com.tomato.clock.ai.AiModelSelection
 import com.tomato.clock.ai.AiResult
+import com.tomato.clock.ai.AiStreamEvent
 import com.tomato.clock.ai.ChatContent
 import com.tomato.clock.ai.ChatMessage
 import com.tomato.clock.ai.ChatRequest
@@ -77,6 +78,21 @@ class LecturePipelineResumeTest {
                 text.contains("【分段输出") -> AiResult.Success(first)
                 text.contains("继续写同一节") -> { continueCalls++; continueBlock(request, continueCalls) }
                 else -> AiResult.Failure.Parse("unexpected prompt")
+            }
+        }
+
+        override suspend fun completeStream(
+            request: ChatRequest,
+            onEvent: suspend (AiStreamEvent) -> Unit
+        ): AiResult<ChatResponse> {
+            return when (val r = completeJsonObject(request)) {
+                is AiResult.Success -> {
+                    val text = r.data.toString()
+                    text.chunked(40).forEach { onEvent(AiStreamEvent.Content(it)) }
+                    onEvent(AiStreamEvent.Done(0, 0))
+                    AiResult.Success(ChatResponse(content = text, promptTokens = 0, completionTokens = 0))
+                }
+                is AiResult.Failure -> r
             }
         }
     }

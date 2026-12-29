@@ -310,6 +310,46 @@ class AiClientImplTest {
     }
 
     @Test
+    fun jsonSchemaRequest_sendsJsonSchemaAndFallsBackOn400() = runTest {
+        enableConfig()
+        val schema = Json.parseToJsonElement(
+            """{"type":"object","properties":{"say":{"type":"string"}},"required":["say"]}"""
+        ).jsonObject
+        // 第一发：网关不认识 json_schema，回 400；第二发自动退回 json_object 成功
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":"unsupported response_format json_schema"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"{\"say\":\"ok\"}"}}]}"""))
+        val result = client.complete(
+            ChatRequest(
+                messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text("hi"))),
+                jsonMode = true,
+                jsonSchema = schema,
+                jsonSchemaName = "xike_test"
+            )
+        )
+        assertTrue(result is AiResult.Success)
+        val first = server.takeRequest().body.readUtf8()
+        assertTrue(first.contains("\"response_format\":{\"type\":\"json_schema\""))
+        assertTrue(first.contains("\"name\":\"xike_test\""))
+        assertTrue(first.contains("\"strict\":false"))
+        val second = server.takeRequest().body.readUtf8()
+        assertTrue(second.contains("\"response_format\":{\"type\":\"json_object\"}"))
+
+        // 记住该 provider/model 不支持 schema：下一次直接发 json_object，不再先打 400
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"{\"say\":\"ok\"}"}}]}"""))
+        client.complete(
+            ChatRequest(
+                messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text("hi again"))),
+                jsonMode = true,
+                jsonSchema = schema,
+                jsonSchemaName = "xike_test"
+            )
+        )
+        val third = server.takeRequest().body.readUtf8()
+        assertTrue(third.contains("\"response_format\":{\"type\":\"json_object\"}"))
+        assertTrue(!third.contains("json_schema"))
+    }
+
+    @Test
     fun imageRequestOnTextOnlyModel_failsUnsupportedWithoutNetwork() = runTest {
         enableConfig()
         server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"should not be used"}}]}"""))

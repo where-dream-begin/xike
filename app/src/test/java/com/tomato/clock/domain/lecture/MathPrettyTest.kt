@@ -1,6 +1,7 @@
 package com.tomato.clock.domain.lecture
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** 0.4.31：公式/LaTeX 轻量排版美化。 */
@@ -29,5 +30,12 @@ class MathPrettyTest {
     fun stripsMathDelimitersAndLeavesPlainTextAlone() {
         assertEquals("先看开口方向", MathPretty.pretty("先看开口方向"))
         assertEquals("x²-4x+3", MathPretty.pretty("\$x^2-4x+3\$"))
+    }
+
+    @Test
+    fun stripsDelimitersMarkdownAndUnknownCommonCommands() {
+        val pretty = MathPretty.pretty("\\(\\alpha \\sim c \\cdot x^n \\Rightarrow \\alpha \\text{ 为 } n\\text{ 阶无穷小}\\)")
+        assertTrue(pretty.contains("α ∼ c · xⁿ ⇒ α 为 n 阶无穷小"))
+        assertEquals("arcsin x", MathPretty.pretty("**\\(\\arcsin x\\)**"))
     }
 }

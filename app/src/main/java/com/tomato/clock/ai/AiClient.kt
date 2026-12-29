@@ -117,6 +117,9 @@ class AiClientImpl(
     /** 0.2.9：不支持 tools 参数的 provider/model（首次 400 后记住，避免每次都多打一次请求） */
     private val nativeSearchUnsupported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
+    /** 0.4.55：不支持 response_format=json_schema 的 provider/model（首次 400 后记住，退回 json_object） */
+    private val jsonSchemaUnsupported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     override fun setModelOverride(model: String?) {
         modelOverride = model?.trim()?.takeIf { it.isNotEmpty() }
         if (modelOverride == null) providerOverride = null
@@ -408,11 +411,22 @@ class AiClientImpl(
     private fun executeOnce(request: ChatRequest, candidate: AiCandidate): AiResult<ChatResponse> {
         val nativeKey = "${candidate.providerId}/${candidate.model}"
         val useNative = candidate.nativeSearch && !nativeSearchUnsupported.contains(nativeKey)
-        val (code, result) = postChat(request, candidate, useNative)
+        val schemaActive = request.jsonMode && request.jsonSchema != null && !jsonSchemaUnsupported.contains(nativeKey)
+        var effective = if (schemaActive) request else if (request.jsonSchema != null) request.copy(jsonSchema = null) else request
+        var (code, result) = postChat(effective, candidate, useNative)
+        // 0.4.55：网关不认 json_schema 时退回 json_object 并记住，避免每次多打一次 400
+        if (schemaActive && code == 400) {
+            jsonSchemaUnsupported += nativeKey
+            Log.w("AiClient", "JSON Schema 结构化输出不被支持（$nativeKey），降级为 json_object")
+            effective = effective.copy(jsonSchema = null)
+            val again = postChat(effective, candidate, useNative)
+            code = again.first
+            result = again.second
+        }
         if (useNative && code == 400) {
             nativeSearchUnsupported += nativeKey
             Log.w("AiClient", "原生联网不被支持（$nativeKey），改为纯文本协议")
-            return postChat(request, candidate, nativeSearch = false).second
+            return postChat(effective, candidate, nativeSearch = false).second
         }
         return result
     }
@@ -493,7 +507,9 @@ class AiClientImpl(
     ): AiResult<ChatResponse> {
         val nativeKey = "${candidate.providerId}/${candidate.model}"
         val useNative = candidate.nativeSearch && !nativeSearchUnsupported.contains(nativeKey)
-        val body = buildRequestJson(request, candidate.model, stream = true, nativeSearch = useNative).toString()
+        val schemaActive = request.jsonMode && request.jsonSchema != null && !jsonSchemaUnsupported.contains(nativeKey)
+        val effective = if (schemaActive) request else if (request.jsonSchema != null) request.copy(jsonSchema = null) else request
+        val body = buildRequestJson(effective, candidate.model, stream = true, nativeSearch = useNative).toString()
         val httpRequest = Request.Builder()
             .url("${candidate.baseUrl}/chat/completions")
             .header("Authorization", "Bearer ${candidate.apiKey}")
@@ -548,11 +564,17 @@ class AiClientImpl(
         } finally {
             cancelHandle?.dispose()
         }
+        // 0.4.55/0.4.56：流式请求同样支持 JSON Schema，不支持时退回 json_object 并记住
+        if (schemaActive && result is AiResult.Failure.Network && result.cause.message == "HTTP 400") {
+            jsonSchemaUnsupported += nativeKey
+            Log.w("AiClient", "stream JSON Schema 不被支持（$nativeKey），降级为 json_object")
+            return executeStreamOnce(effective.copy(jsonSchema = null), candidate, onEvent)
+        }
         // 网关不认识 tools 参数时回退一次（并记住这组 provider/model）
         if (useNative && result is AiResult.Failure.Network && result.cause.message == "HTTP 400") {
             nativeSearchUnsupported += nativeKey
             Log.w("AiClient", "stream 原生联网不被支持（$nativeKey），改为纯文本协议")
-            return executeStreamOnce(request, candidate, onEvent)
+            return executeStreamOnce(effective, candidate, onEvent)
         }
         return result
     }
@@ -649,7 +671,19 @@ class AiClientImpl(
                 request.messages.forEach { add(buildMessageJson(it)) }
             })
             if (request.jsonMode) {
-                put("response_format", buildJsonObject { put("type", "json_object") })
+                val schema = request.jsonSchema
+                if (schema != null) {
+                    put("response_format", buildJsonObject {
+                        put("type", "json_schema")
+                        put("json_schema", buildJsonObject {
+                            put("name", request.jsonSchemaName)
+                            put("strict", false)
+                            put("schema", schema)
+                        })
+                    })
+                } else {
+                    put("response_format", buildJsonObject { put("type", "json_object") })
+                }
             }
             // 0.2.9 官方原生联网：OpenAI 兼容的搜索工具声明
             if (nativeSearch) {

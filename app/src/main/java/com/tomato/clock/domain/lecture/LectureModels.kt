@@ -200,6 +200,18 @@ sealed interface LectureEvent {
         val done: Boolean = false,
         val failed: Boolean = false
     ) : LectureEvent
+    /**
+     * 0.4.56：SSE 流式预览——规范题/备课首段还在生成时，把已解析出的题干、解题骨架、
+     * 大纲标题与当前步骤旁白实时推给运行页，实现「边生成边渲染」。
+     */
+    data class Partial(
+        val stage: LectureStage,
+        val title: String = "",
+        val body: String = "",
+        val lines: List<String> = emptyList(),
+        val receivedChars: Int = 0
+    ) : LectureEvent
+
     /** 0.4.25：附带最终读题引擎与模型自标的不确定位置，供确认页提示「这里请核对」。 */
     data class Read(
         val originalText: String,

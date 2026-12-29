@@ -1028,6 +1028,10 @@ easoningTokens；全量单测 515/515 通过。
 | E-196 | 2026-12-29 | 0.4.48 使用时长聚合 | 已解决 | `AndroidAppUsageProvider.buildList` 对 `Map.Entry` 序列用 `filter { pkg -> getLaunchIntentForPackage(pkg) }`，编译报参数类型不匹配（Entry vs String） | 改为解构 `.filter { (pkg, _) -> ... }` |
 | E-197 | 2026-12-29 | 0.4.49 灰度遮罩阻塞 | 已解决 | 护眼灰度开启后切到桌面/其他应用无法正常点击；logcat 提示 `system alert window ... FLAG_NOT_TOUCHABLE and LayoutParams.alpha = 1.00 > 0.80, setting alpha to 0.80`；且遮罩刚添加即被自身窗口事件移除 | 不透明度改由 `LayoutParams.alpha=0.24/0.34` 控制并补 `FLAG_NOT_TOUCH_MODAL`、去 `LAYOUT_NO_LIMITS`；遮罩 View 设 `IMPORTANT_FOR_ACCESSIBILITY_NO`；事件里按 className 区分自身 MainActivity 与遮罩窗口，仅 MainActivity 回前台才隐藏 |
 | E-198 | 2026-12-29 | 0.4.50 系统灰度权限无效 | 已解决 | `pm grant com.tomato.clock WRITE_SECURE_SETTINGS` 返回 0 但 `dumpsys package` 无该权限、启动后系统灰度仍为 0 | Manifest 漏声明 `WRITE_SECURE_SETTINGS`（需 `tools:ignore="ProtectedPermissions"`）；补声明后重新安装授权，启动即写入 `accessibility_display_daltonizer_enabled=1` |
+| E-199 | 2026-12-29 | 0.4.51 应用内更新真机验证 | 已解决 | 安装临时 0.4.49 调试验证包时 `adb install -r` 报 `adb.exe: no devices/emulators found`，`adb devices -l` 列表为空，真机 USB 连接已断开，无法完成下载进度条/安装器拉起真机验证 | 设备重新连接后实测通过：检查到 v0.4.50 → 进度条 0%→4%→49%→52%→78%→完成 → 首次未授权自动跳转「安装未知应用」页 → 授权返回自动拉起 HyperOS 系统安装器；随后已覆盖安装正式 release 0.4.51 |
+| E-200 | 2026-12-30 | 0.4.52 板书公式源码外露 | 已解决 | 板书步骤出现 `**题目**` 与 `\alpha \sim c \cdot x^n \Rightarrow \alpha \text{ 为 } n\text{ 阶无穷小}` 等原始 Markdown/LaTeX 源码 | ① `LatexHtml` 公式片段扫描支持花括号内中文（`\text{中文}` 不再被截断），新增 `formulaMarkdown` 把纯 LaTeX 包成块级公式；② `board` 改用 `LatexMathText` 渲染（原用 MathPretty 纯文本导致 `**`、`\(...\)` 外露）；③ 解析阶段 `normalizeStepBoardFormula` 把误填进 `formula` 的 Markdown/题目整段迁移到 `board`；④ 同步加固提示词；⑤ `MathPretty` 剥离 `\(...\)`/`**` 并补充 `\sim`、`\arcsin` 等命令 |
+| E-201 | 2026-12-30 | 0.4.53 讲完不出现课堂小结 | 已解决 | 播放到最后一句话结束后 `cursor` 停在 `lines.lastIndex`，而 `finished` 判断是 `cursor >= lines.size`，导致「关键方法」「全课归纳」卡片始终不显示 | 最后一句讲完时置 `cursor = lines.size`、`playing = false`，触发 `finished` 显示课堂小结并自动滚动到小结区；讲完后按播放从 0 重新回看 |
+| E-202 | 2026-12-30 | 0.4.55 schema 校验过严 | 已解决 | 新增 `LectureJsonSchemas.validateNormalize` 强制要求 `approaches` 非空，导致旧模型/测试简化输出（只有 normalizedText）触发额外重试甚至失败，21 个讲题单测报错 | 将 `approaches` 改为可选字段（给出时校验必须为对象数组且含 name/idea），schema required 仅保留 `normalizedText`，重跑单测全部通过 |
 
 ## E-190：删除动画播放器后编译失败（已解决）
 - **现象**：删除 `LecturePlayer.kt`、`SceneCanvas.kt` 后 `compileDebugKotlin` 报 `LectureVisuals.kt:71/356/365 Unresolved reference 'easeOutCubic'`。
@@ -1082,3 +1086,46 @@ easoningTokens；全量单测 515/515 通过。
 - **原因**：`AndroidManifest.xml` 只写了读写逻辑，没有声明 `<uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />`，未声明的权限无法被授予。
 - **解决**：在 Manifest 补充声明并重新安装，`pm grant` 后 `dumpsys package` 显示 `WRITE_SECURE_SETTINGS: granted=true`，启动应用后 `accessibility_display_daltonizer_enabled=1`、`accessibility_display_daltonizer=0`，且不再显示悬浮遮罩。
 - **守则**：任何需要 `pm grant` 的特殊权限都必须先在 Manifest 声明（即使授予入口在外部 Termux/PC）。
+
+## E-199：应用内更新真机验证时 adb 设备丢失（已解决·环境）
+- **现象**：构建 0.4.51 后，为验证「发现新版本 → 应用内下载 → 拉起系统安装器」临时将版本号改为 0.4.49 生成 debug 包安装测试，执行 `adb install -r` 报 `adb.exe: no devices/emulators found`，随后 `adb devices -l` 列表为空。
+- **原因**：测试机 USB 连接已断开（与代码无关）。
+- **处理**：设备重新连接后（`65cb7c2`）使用该临时 0.4.49/versionCode 451 调试验证包实测：
+  1. 设置页点「检查更新」发现「新版本 v0.4.50」，出现「下载并安装 v0.4.50」；
+  2. 点击后进度条实时推进：`正在连接下载服务器…` → `1 KB / 5.5 MB · 0%` → `4%` → `49%` → `52%` → `78%` → 下载完成并通过 APK 校验；
+  3. 首次未授予安装权限，自动跳转 HyperOS「安装未知应用」授权页；授权返回后自动继续，提示「已打开系统安装器，请按提示完成安装」；
+  4. 系统安装器（`com.miui.packageinstaller`）成功拉起并识别安装包，显示「继续安装」（因测试包 versionCode 451 高于下载的 0.4.50/450 属预期降级冲突，未继续安装）；
+  5. 最后已覆盖安装正式 release 0.4.51（versionCode 451），`dumpsys package` 确认 `versionName=0.4.51`。
+
+## E-200：板书原始 LaTeX / Markdown 源码外露（已解决）
+- **现象**：真机截图显示讲题板书的步骤卡片直接出现 `**题目**：...` 与 `\alpha \sim c \cdot x^n \Rightarrow \alpha \text{ 为 } n\text{ 阶无穷小}` 等源码；`\text{ 为 }` 含中文的公式被 KaTeX 报错按红字源码显示。
+- **原因**：
+  1. `LatexHtml` 的裸公式候选正则不允许中文，扫描到 `\text{ 为 }` 时在中文处截断，产出不完整的 `\text{ `，KaTeX 解析失败；
+  2. `BoardStepBlock` 的 `board` 字段用 `Text(MathPretty.pretty(...))` 纯文本渲染，未走 Markdown/KaTeX，导致 `**粗体**`、`\(...\)` 定界符与未知命令原样显示；
+  3. `formula` 字段被模型误填整段题目/Markdown 板书时，仍按纯 LaTeX 渲染。
+- **解决**：
+  1. `LatexHtml` 改为花括号感知的公式片段扫描（`{}` 内允许中文与标点），新增 `formulaMarkdown` 把纯 LaTeX 核心公式包成块级 `$$...$$`；
+  2. `BoardStepBlock` 中 `formula` 走 `formulaMarkdown + LatexMathText`，`board` 改走 `LatexMathText`；
+  3. `LecturePipeline.parseStep` 通过 `normalizeStepBoardFormula` 清洗 formula（去 `$` 定界符；含 `**`/列表/标题则迁回 board），并加固备课提示词；
+  4. `MathPretty` 补充剥离 `\(...\)`/`\[...\]`/`**` 与 `\sim`、`\arcsin` 等命令，兜底旁白行；
+  5. 新增/更新 `LatexHtmlTest`、`MathPrettyTest` 覆盖截图原文，单测通过。
+
+## E-201：讲完不出现「关键方法 / 全课归纳」课堂小结（已解决）
+- **现象**：0.4.53 想让讲完后总结，检查发现最后一句播放完毕时 `playing=false` 但 `cursor` 仍等于 `lines.lastIndex`；`finished = cursor >= lines.size` 永远为 false，小结卡片从不渲染。
+- **解决**：播放结束分支改为 `cursor = lines.size`、`typed = 0`、`playing = false`；`finished` 生效后展示带「✎ 课堂小结」标题的 `LectureKeyMethodCard`（关键方法/易错点）与 `LectureSummaryCard`（全课归纳/答案），并自动滚动到小结区；讲完后再点播放会从头回看。
+
+## E-202：schema 校验过严导致简化输出被误拒（已解决）
+- **现象**：0.4.55 首次接入 `LectureJsonSchemas.validateNormalize` 时强制要求 `approaches` 非空，讲题单测中 21 个用例失败（旧模型/简化输出只返回 normalizedText）。
+- **解决**：`approaches` 改为可选：存在时校验类型与条目 name/idea，不强制存在；schema required 仅保留 `normalizedText`。重跑 `LecturePipelineTest` / `LecturePipelineResumeTest` / `AiClientImplTest` / `LectureJsonSchemasTest` 全部通过。
+
+## E-203：流式预览接入后事件顺序与回退请求数变化（已解决）
+- **现象**：0.4.56 接入 SSE 后，既有单测出现 5 处失败：① happy path 阶段事件顺序断言把新增 `Partial` 当成阶段结果；② 模拟 `Failure.Parse` 的脏输出被流式与 `requestJson` 各请求一次，请求数翻倍；③ 网络失败路径多补打一次非流式请求，计数不符；④ 脏流式输出回退后重复 json_object 被默认正常结果覆盖，未按失败收场。
+- **解决**：① 事件顺序断言排除 `Partial`（流式进度事件）；② 流式结果自带 raw（含 `Failure.Parse.raw`）先直接走 JsonResilience，失败时回退 `requestJson(skipJsonMode=true)` 不再重复 json_object；③ 流式明确网络失败直接返回，不额外补打；④ 同步修正单测预期并重跑通过。
+
+## E-204：真机 SSE 仅返回 reasoning_content 导致预览空白（已解决）
+- **现象**：真机实测第 3 题时，备课首段 SSE 耗时 51.7s 后 `LectureStream` 日志显示 `chars=0 deltas=0 result=Success`，预览卡从未出现，随后模型才输出（推理模型只先吐 reasoning_content，content 为空）。
+- **解决**：`requestJsonStreaming` 已识别「流成功但 content 为空」→ 记录 `fallback non-stream: malformed/empty` 并自动回退 `requestJson`（json_object 失败再纯文本兜底），最终成功进入授课页；无需额外改动。另保留 `LectureStream` 诊断日志便于后续判断流式是否生效及回退原因。
+
+## E-205：流水线直接调用 android.util.Log 导致 JVM 单测全挂（已解决）
+- **现象**：0.4.57 在 `LecturePipeline.requestJsonStreaming` 中直接调用 `android.util.Log.w`，本地 JVM 单测出现 `Method w in android.util.Log not mocked`，24 个讲题用例失败。
+- **解决**：诊断日志统一用 `runCatching { android.util.Log.w(...) }` 包裹（真机正常输出、JVM 单测安全忽略），重跑全量单测通过。

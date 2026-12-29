@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- 0.4.16 AI 讲题拍照：全分辨率原图写入 cache/camera，经 FileProvider 授权给系统相机 App -->
+<!-- 0.4.51 应用内更新：下载的安装包写入 cache/updates，经 FileProvider 授权给系统安装器 -->
 <paths>
     <cache-path name="camera" path="camera/" />
+    <cache-path name="updates" path="updates/" />
 </paths>

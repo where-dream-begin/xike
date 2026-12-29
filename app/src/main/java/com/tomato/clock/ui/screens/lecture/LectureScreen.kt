@@ -935,6 +935,47 @@ private fun LectureRunningPage(state: LectureUiState, onCancel: (() -> Unit)? = 
                         }
                     }
                 }
+                // 0.4.56：SSE 流式输出预览——不再干等整段 JSON，AI 写到哪就显示到哪
+                if (state.streamStage != null && (state.streamBody.isNotBlank() || state.streamLines.isNotEmpty())) {
+                    Spacer(Modifier.height(12.dp))
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                            .background(p.chipFill)
+                            .border(1.dp, PencilPenSoft.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                            .padding(horizontal = 11.dp, vertical = 9.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("✎", fontSize = 11.sp, color = PencilPen)
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                state.streamTitle.ifBlank { "AI 正在边写边出" },
+                                fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.text,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text("${state.streamChars} 字", fontSize = 10.sp, color = p.muted)
+                        }
+                        if (state.streamLines.isNotEmpty()) {
+                            Spacer(Modifier.height(6.dp))
+                            state.streamLines.forEach { line ->
+                                Text(
+                                    line,
+                                    fontSize = 11.5.sp, lineHeight = 18.sp, color = p.text.copy(alpha = 0.9f),
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        if (state.streamBody.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                state.streamBody.takeLast(360),
+                                fontSize = 11.5.sp, lineHeight = 19.sp,
+                                fontFamily = FontFamily.Serif,
+                                color = p.text.copy(alpha = 0.86f),
+                                maxLines = 7, overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
                 if (elapsedSec >= 45) {
                     Spacer(Modifier.height(9.dp))
                     Text(
@@ -1070,6 +1111,8 @@ private fun LectureResultPage(
         LectureBoardView(
             lesson = lesson,
             tutorTurns = state.tutorTurns,
+            tutorBusy = state.tutorBusy,
+            tutorError = state.tutorError,
             onAskStep = openAsk,
             onOpenTeachBack = {
                 onOpenTeachBack()
@@ -1097,8 +1140,15 @@ private fun LectureResultPage(
                     state = state,
                     currentStep = currentStep,
                     steps = lesson.steps,
-                    onConfused = onConfused,
-                    onAsk = onAsk,
+                    // 0.4.52：发起追问/没听懂后收起面板，让回答直接继续写在黑板上
+                    onConfused = { idx ->
+                        onConfused(idx)
+                        panelOpen = false
+                    },
+                    onAsk = { idx, question ->
+                        onAsk(idx, question)
+                        panelOpen = false
+                    },
                     onAnswerQuiz = onAnswerQuiz,
                     onRequestVariant = onRequestVariant,
                     onToggleVariant = onToggleVariant,

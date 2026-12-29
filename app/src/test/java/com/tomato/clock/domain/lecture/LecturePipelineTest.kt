@@ -181,7 +181,11 @@ class LecturePipelineTest {
         /** 0.4.8：默认纯文本模型（走 OCR）；true = 支持图片输入，可先用主模型读图 */
         private val visionCapable: Boolean = false,
         /** 0.4.16：继承的对话模型是否支持图片；false 时只能由 auto 借用其它多模态模型 */
-        private val inheritedVision: Boolean = visionCapable
+        private val inheritedVision: Boolean = visionCapable,
+        /** 0.4.56：模拟流式协议不被网关支持 */
+        private val streamFailure: AiResult.Failure? = null,
+        /** 0.4.56：模拟流式返回脏数据 */
+        private val streamMalformed: String? = null
     ) : AiClient {
         val jsonRequests = mutableListOf<ChatRequest>()
         val completeRequests = mutableListOf<ChatRequest>()
@@ -205,6 +209,27 @@ class LecturePipelineTest {
             if (delayMs > 0L) kotlinx.coroutines.delay(delayMs)
             jsonHandler?.let { return it(request) }
             return if (request.userText().contains("【题目重写要求】")) normalizeResult else prepareResult
+        }
+
+        override suspend fun completeStream(
+            request: ChatRequest,
+            onEvent: suspend (com.tomato.clock.ai.AiStreamEvent) -> Unit
+        ): AiResult<com.tomato.clock.ai.ChatResponse> {
+            streamFailure?.let { return it }
+            streamMalformed?.let { text ->
+                text.chunked(40).forEach { onEvent(com.tomato.clock.ai.AiStreamEvent.Content(it)) }
+                onEvent(com.tomato.clock.ai.AiStreamEvent.Done(0, 0))
+                return AiResult.Success(com.tomato.clock.ai.ChatResponse(content = text, promptTokens = 0, completionTokens = 0))
+            }
+            return when (val r = completeJsonObject(request)) {
+                is AiResult.Success -> {
+                    val text = r.data.toString()
+                    text.chunked(42).forEach { onEvent(com.tomato.clock.ai.AiStreamEvent.Content(it)) }
+                    onEvent(com.tomato.clock.ai.AiStreamEvent.Done(0, 0))
+                    AiResult.Success(com.tomato.clock.ai.ChatResponse(content = text, promptTokens = 0, completionTokens = 0))
+                }
+                is AiResult.Failure -> r
+            }
         }
     }
 
@@ -233,6 +258,50 @@ class LecturePipelineTest {
             error?.let { throw it }
             return result
         }
+    }
+
+    // ------------------------------------------------------------------
+    // 0.4.56：流式边生成边渲染（规范题 / 备课首段）+ 不支持流式自动回退
+    // ------------------------------------------------------------------
+
+    @Test
+    fun streamingEmitsPartialPreviewsBeforeStageEvents() = runBlocking {
+        val ai = FakeLectureAi()
+        val events = mutableListOf<LectureEvent>()
+        val result = LecturePipeline(ai, null, null).run(LectureInput(text = "求二次函数最值"), events::add)
+        assertTrue(result is LectureResult.Success)
+        val partials = events.filterIsInstance<LectureEvent.Partial>()
+        assertTrue("应推送规范题流式预览", partials.any { it.stage == LectureStage.NORMALIZE })
+        assertTrue("应推送备课首段流式预览", partials.any { it.stage == LectureStage.PREPARE })
+        val preview = partials.filter { it.stage == LectureStage.PREPARE }.last()
+        assertTrue("预览应包含大纲/步骤", preview.lines.isNotEmpty() || preview.body.isNotBlank())
+        assertTrue(preview.receivedChars > 0)
+        // 预览必须出现在阶段结果事件之前（真正边生成边显示）
+        val firstNormalizePreview = events.indexOfFirst { it is LectureEvent.Partial && it.stage == LectureStage.NORMALIZE }
+        val normalizedAt = events.indexOfFirst { it is LectureEvent.Normalized }
+        assertTrue(firstNormalizePreview in 0 until normalizedAt)
+        val firstPreparePreview = events.indexOfFirst { it is LectureEvent.Partial && it.stage == LectureStage.PREPARE }
+        val draftAt = events.indexOfFirst { it is LectureEvent.LessonDraft }
+        assertTrue(firstPreparePreview in 0 until draftAt)
+    }
+
+    @Test
+    fun streamUnsupportedFallsBackToNonStreamRequest() = runBlocking {
+        // 网关不支持 SSE：HTTP 400 → 自动回退非流式，讲题仍成功
+        val ai = FakeLectureAi(streamFailure = AiResult.Failure.Network(IOException("HTTP 400")))
+        val result = LecturePipeline(ai, null, null).run(LectureInput(text = "求二次函数最值"))
+        assertTrue(result is LectureResult.Success)
+        // normalize + prepare 各回退一次非流式请求
+        assertEquals(2, ai.jsonRequests.size)
+    }
+
+    @Test
+    fun malformedStreamFallsBackToResilientNonStreamRepair() = runBlocking {
+        // 流式输出完全不是 JSON：回退纯文本修复仍失败 → 收成可读失败，不把垃圾当结果
+        val ai = FakeLectureAi(streamMalformed = "这不是 JSON，也没有任何题目结构")
+        val result = LecturePipeline(ai, null, null).run(LectureInput(text = "求二次函数最值"))
+        assertTrue(result is LectureResult.Failure)
+        assertEquals(LectureStage.NORMALIZE, (result as LectureResult.Failure).stage)
     }
 
     // ------------------------------------------------------------------
@@ -296,7 +365,8 @@ class LecturePipelineTest {
         // 0.4.2：Progress 是实时进度的节拍播报，不计入「阶段结果事件」的顺序断言
         // 0.4.17：Activity 是真实流程时间线事件，同样不计入阶段结果事件
         val nonStage = events.filter {
-            it !is LectureEvent.Stage && it !is LectureEvent.Progress && it !is LectureEvent.Activity
+            it !is LectureEvent.Stage && it !is LectureEvent.Progress && it !is LectureEvent.Activity &&
+                it !is LectureEvent.Partial
         }
         assertEquals(
             listOf("Read", "Normalized", "Retrieved", "Prepared", "LessonDraft"),
@@ -872,7 +942,8 @@ class LecturePipelineTest {
         assertTrue(f1.message.contains("题目重写失败"))
         assertTrue(f1.message.contains("socket timeout"))
         assertEquals(LectureStageStatus.FAILED, (events.last() as LectureEvent.Stage).status)
-        assertEquals(2, netAi.allRequestCount)
+        // 0.4.56：流式请求直接返回网络失败，不再额外补打一次非流式请求
+        assertEquals(1, netAi.allRequestCount)
 
         // PREPARE：JSON 非法，fallback 仍是自然语言
         val badAi = FakeLectureAi(

@@ -40,15 +40,26 @@ object MathPretty {
         "rightarrow" to "→", "to" to "→", "leftarrow" to "←",
         "Rightarrow" to "⇒", "Leftarrow" to "⇐", "leftrightarrow" to "↔",
         "int" to "∫", "sum" to "∑", "prod" to "∏", "partial" to "∂", "prime" to "′",
-        "ldots" to "…", "cdots" to "⋯", "dots" to "…"
+        "ldots" to "…", "cdots" to "⋯", "dots" to "…",
+        "sim" to "∼", "simeq" to "≃", "cong" to "≅", "equiv" to "≡",
+        "sin" to "sin", "cos" to "cos", "tan" to "tan", "cot" to "cot", "sec" to "sec", "csc" to "csc",
+        "arcsin" to "arcsin", "arccos" to "arccos", "arctan" to "arctan",
+        "log" to "log", "ln" to "ln", "lg" to "lg", "exp" to "exp", "lim" to "lim",
+        "max" to "max", "min" to "min", "circ" to "°",
+        "varepsilon" to "ε", "phi" to "φ", "omega" to "ω", "rho" to "ρ",
+        "tau" to "τ", "eta" to "η", "zeta" to "ζ", "nu" to "ν", "xi" to "ξ",
+        "psi" to "ψ", "chi" to "χ", "longrightarrow" to "⟶"
     )
 
     fun pretty(raw: String): String {
         var s = raw.trim()
         if (s.isEmpty()) return s
 
-        // 去掉数学定界符
+        // 去掉数学定界符（$ / \( \) / \[ \]）与 Markdown 粗体标记
+        s = s.replace("\\(", "").replace("\\)", "")
+            .replace("\\[", "").replace("\\]", "")
         s = s.replace("$$", "").replace("$", "")
+        s = s.replace("**", "")
 
         // \frac{a}{b} → (a)/(b)；\dfrac / \tfrac 同理
         val frac = Regex("""\\[dt]?frac\{([^{}]+)\}\{([^{}]+)\}""")

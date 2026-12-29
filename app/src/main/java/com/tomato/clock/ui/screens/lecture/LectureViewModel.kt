@@ -93,6 +93,12 @@ data class LectureUiState(
     val activities: List<LectureActivity> = emptyList(),
     /** 0.4.17：各阶段真实耗时（毫秒），阶段结束后填充 */
     val stageDurationsMs: Map<LectureStage, Long> = emptyMap(),
+    /** 0.4.56：SSE 流式输出预览（AI 还在生成时边写边显示题干/骨架/大纲） */
+    val streamStage: LectureStage? = null,
+    val streamTitle: String = "",
+    val streamBody: String = "",
+    val streamLines: List<String> = emptyList(),
+    val streamChars: Int = 0,
     /** 0.4.9：分段分镜是否已全部写完；false 时即使已可播放，后台仍在续写 */
     val generationComplete: Boolean = false,
     val generatedSteps: Int = 0,
@@ -549,7 +555,7 @@ class LectureViewModel(
                     st.copy(
                         tutorTurns = LectureInteractionRules.appendTurn(
                             st.tutorTurns,
-                            LectureTutorTurn(role = "ai", text = reply.say, stepIndex = stepIndex, board = reply.board)
+                            LectureTutorTurn(role = "ai", text = reply.say, stepIndex = stepIndex, board = reply.board, label = "续写")
                         ),
                         tutorBusy = false,
                         tutorError = null
@@ -782,6 +788,13 @@ class LectureViewModel(
             liveDetail = e.detail,
             liveLog = appendLog(s.liveLog, e.headline)
         )
+        is LectureEvent.Partial -> s.copy(
+            streamStage = e.stage,
+            streamTitle = e.title,
+            streamBody = e.body,
+            streamLines = e.lines,
+            streamChars = e.receivedChars
+        )
         is LectureEvent.Activity -> s.copy(
             activities = (s.activities + LectureActivity(
                 atMs = e.elapsedMs,
@@ -797,12 +810,19 @@ class LectureViewModel(
         )
         is LectureEvent.Read -> s.copy(originalText = e.originalText, ocrText = e.ocrText)
         is LectureEvent.Verified -> s.copy(verifyStatus = e.status, verifyNote = e.note, verifySecondAnswer = e.secondAnswer)
-        is LectureEvent.Normalized -> s.copy(problem = e.problem)
+        is LectureEvent.Normalized -> s.copy(
+            problem = e.problem,
+            streamStage = null, streamTitle = "", streamBody = "", streamLines = emptyList(), streamChars = 0
+        )
         is LectureEvent.Retrieved -> s.copy(sources = e.sources, retrievalNote = e.note)
-        is LectureEvent.Prepared -> s.copy(outline = e.outline)
+        is LectureEvent.Prepared -> s.copy(
+            outline = e.outline,
+            streamStage = null, streamTitle = "", streamBody = "", streamLines = emptyList(), streamChars = 0
+        )
         is LectureEvent.LessonDraft -> {
             val sameLesson = s.lesson != null && s.lesson.createdAt == e.lesson.createdAt
             s.copy(
+            streamStage = null, streamTitle = "", streamBody = "", streamLines = emptyList(), streamChars = 0,
             // 第一段写完就进入授课页；后续段继续到达时同一播放器原地追加时间轴。
             phase = LecturePhase.READY,
             lesson = e.lesson,

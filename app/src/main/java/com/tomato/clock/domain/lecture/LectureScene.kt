@@ -86,12 +86,28 @@ data class SceneOp(
  * 一句话一动作：say 是要念的台词，ops 是这句话要加进画面的东西，
  * focus 是这句话要点亮/着重显示的对象 id（讲完自动降回普通样式）。
  */
+/**
+ * 0.4.53：老师随手划的重点（铅笔手写批注）。
+ * style：wavy（波浪线）/ box（框出）/ circle（圈出）/ highlight（荧光笔）/ underline（下划线）/ double（双下划线）
+ * target：problem（原题题干）/ line（当前这句文字稿）/ formula（本步核心公式）/ board（本步板书）
+ * text 是目标文本里要标注的原文片段；note 是短旁批（如“关键条件”）。
+ */
+@Serializable
+data class LectureMark(
+    val style: String = "wavy",
+    val text: String = "",
+    val note: String = "",
+    val target: String = "line"
+)
+
 @Serializable
 data class LectureCue(
     val say: String = "",
     val ops: List<SceneOp> = emptyList(),
     val focus: List<String> = emptyList(),
-    val board: String = ""
+    val board: String = "",
+    /** 0.4.53：这句话朗读时同步画到黑板/题干上的手写批注 */
+    val marks: List<LectureMark> = emptyList()
 )
 
 /** 整节课共用的基础图：dim=2 平面 / dim=3 立体 */

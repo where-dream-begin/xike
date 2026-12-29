@@ -70,9 +70,30 @@ internal object LectureSceneJson {
             say = say.take(200),
             ops = ops,
             focus = item.strList("focus").take(12),
-            board = item.text("board").take(400)
+            board = item.text("board").take(400),
+            marks = item.array("marks").mapNotNull { parseMark(it) }.take(3)
         )
     }.take(MAX_CUES)
+
+    private val MARK_STYLES = setOf("wavy", "box", "circle", "highlight", "underline", "double")
+
+    private fun parseMark(raw: JsonObject): LectureMark? {
+        val text = raw.text("text").trim().trim('"', '“', '”', '「', '」').take(80)
+        if (text.isEmpty()) return null
+        val style = raw.text("style").lowercase().takeIf { it in MARK_STYLES } ?: "wavy"
+        val target = when (raw.text("target").lowercase()) {
+            "problem", "题干", "question" -> "problem"
+            "formula", "公式" -> "formula"
+            "board", "板书" -> "board"
+            else -> "line"
+        }
+        return LectureMark(
+            style = style,
+            text = text,
+            note = raw.text("note").trim().trim('"', '“', '”').take(10),
+            target = target
+        )
+    }
 
     private fun parseOp(o: JsonObject): SceneOp? {
         val op = o.text("op").lowercase()

@@ -48,6 +48,29 @@ class LectureSceneFlowTest {
         assertEquals("l1", cues.first().ops.first().id)
         assertEquals(listOf("B", "C"), cues.first().ops.first().of)
 
+        // 0.4.53：cue 手写批注解析（样式/目标容错、中文目标别名、空文本丢弃）
+        val marked = LectureSceneJson.parseCues(
+            listOf(
+                obj(
+                    """{"say":"圈出关键条件，x 趋于 0","ops":[],"focus":[],
+                        "marks":[
+                          {"style":"circle","text":"\"x→0\"","note":"关键条件","target":"题干"},
+                          {"style":"unknown","text":"x 趋于 0","target":"line"},
+                          {"style":"box","text":"","target":"formula"}
+                        ]}"""
+                )
+            )
+        )
+        assertEquals(1, marked.size)
+        val marks = marked.first().marks
+        assertEquals(2, marks.size)
+        assertEquals("circle", marks[0].style)
+        assertEquals("x→0", marks[0].text)
+        assertEquals("problem", marks[0].target)
+        assertEquals("关键条件", marks[0].note)
+        assertEquals("wavy", marks[1].style)
+        assertEquals("line", marks[1].target)
+
         val params = LectureSceneJson.parseParams(
             listOf(obj("""{"name":"a","value":2,"min":-5,"max":5,"step":0.5}"""))
         )

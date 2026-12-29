@@ -43,6 +43,12 @@ data class AiModelSelection(val providerId: String? = null, val model: String)
 data class ChatRequest(
     val messages: List<ChatMessage>,
     val jsonMode: Boolean = false,
+    /**
+     * 0.4.55：可选 JSON Schema 结构化输出约束。
+     * 非空且模型/网关支持时发送 response_format=json_schema；不支持时由 AiClient 自动退回 json_object 并记住。
+     */
+    val jsonSchema: kotlinx.serialization.json.JsonObject? = null,
+    val jsonSchemaName: String = "xike_response",
     val temperature: Double = 0.3,
     val maxTokens: Int = 2048,
     /** 2026-12-27 0.2.7：模型梯度路由档位（auto 时由 AiClient 按上下文长度/JSON 模式推断） */

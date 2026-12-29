@@ -54,4 +54,57 @@ class LatexHtmlTest {
         assertTrue(page.contains("LatexBridge.setHeight"))
         assertTrue(page.contains("displayMode"))
     }
+
+    @Test
+    fun keepsChineseInsideTextBracesAsWholeFormula() {
+        // 0.4.52：截图问题——\text{ 为 } 的中文曾被截断成不完整 LaTeX 源码
+        val html = LatexHtml.bodyHtml("\\alpha \\sim c \\cdot x^n \\Rightarrow \\alpha \\text{ 为 } n\\text{ 阶无穷小}")
+        assertTrue(html.contains("data-tex=\"\\alpha \\sim c \\cdot x^n \\Rightarrow \\alpha \\text{ 为 } n\\text{ 阶无穷小}\""))
+        assertFalse(html.contains("阶无穷小\"></span> n"))
+    }
+
+    @Test
+    fun rendersBoardMarkdownBoldAndInlineMath() {
+        val html = LatexHtml.bodyHtml("**题目**：当 x→0 时，求 \\(\\sqrt{1+x}-1\\) 的阶数\n- (A) \\(\\tan x-\\sin x\\)")
+        assertTrue(html.contains("<b>题目</b>"))
+        assertTrue(html.contains("data-tex=\"\\sqrt{1+x}-1\""))
+        assertTrue(html.contains("class=\"li\""))
+    }
+
+    @Test
+    fun formulaMarkdownWrapsPureLatexButKeepsMarkdownBoard() {
+        val wrapped = LatexHtml.formulaMarkdown("\\alpha \\sim c \\cdot x^n \\Rightarrow \\alpha \\text{ 为 } n\\text{ 阶无穷小}")
+        assertTrue(wrapped.startsWith("$$"))
+        assertTrue(wrapped.contains("\\text{ 为 }"))
+        val markdown = "**题目**：当 x→0 时\n- (A) 选项"
+        assertTrue(LatexHtml.formulaMarkdown(markdown) == markdown)
+    }
+
+    @Test
+    fun pageEmbedsPencilMarksAndCandidates() {
+        val marks = listOf(
+            LectureMark(style = "circle", text = "x \\to 0", note = "关键条件", target = "problem"),
+            LectureMark(style = "wavy", text = "最大值", note = "", target = "line")
+        )
+        assertTrue(LatexHtml.markCandidates("x \\to 0").any { it.contains("→") })
+        val page = LatexHtml.page("当 x→0 时，求最大值", dark = false, fontSizePx = 14f, lineHeightPx = 22f, marks = marks)
+        assertTrue(page.contains("function wavyPath"))
+        assertTrue(page.contains("function boxPath"))
+        assertTrue(page.contains("function circlePath"))
+        assertTrue(page.contains("function startMarkAnim"))
+        assertTrue(page.contains("strokeDashoffset"))
+        assertTrue(page.contains("\"s\":\"circle\""))
+        assertTrue(page.contains("window.__xikeSetMarks"))
+        assertTrue(LatexHtml.markCandidates("\$x \\to 0\$").any { it == "x → 0" || it == "x→0" })
+    }
+
+    @Test
+    fun normalizeStepFieldsMovesMarkdownFormulaToBoard() {
+        val (board1, formula1) = normalizeStepBoardFormula("", "**题目**：求极值\n- (A) 1")
+        assertTrue(board1.contains("**题目**"))
+        assertTrue(formula1.isEmpty())
+        val (board2, formula2) = normalizeStepBoardFormula("已有板书", "\\(f(x)=x^2-4x+3\\)")
+        assertTrue(board2 == "已有板书")
+        assertTrue(formula2 == "f(x)=x^2-4x+3")
+    }
 }

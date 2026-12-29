@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -60,8 +61,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tomato.clock.domain.lecture.LatexHtml
+import com.tomato.clock.domain.lecture.LectureCue
 import com.tomato.clock.domain.lecture.LectureCueSplitter
 import com.tomato.clock.domain.lecture.LectureLesson
+import com.tomato.clock.domain.lecture.LectureMark
 import com.tomato.clock.domain.lecture.LectureProblem
 import com.tomato.clock.domain.lecture.LectureStep
 import com.tomato.clock.domain.lecture.LectureTutorTurn
@@ -90,17 +94,26 @@ private data class BoardLine(
     val step: Int,
     val lineInStep: Int,
     val lineCount: Int,
-    val text: String
+    val text: String,
+    val marks: List<LectureMark> = emptyList()
 )
 
 private fun buildBoardLines(lesson: LectureLesson): List<BoardLine> =
     lesson.steps.flatMapIndexed { stepIndex, step ->
-        val says = step.cues.map { it.say }.filter { it.isNotBlank() }
-            .ifEmpty { LectureCueSplitter.split(step.narration).map { it.say } }
-            .filter { it.isNotBlank() }
-            .ifEmpty { listOf(step.narration.ifBlank { step.title }.ifBlank { "第 ${stepIndex + 1} 步" }) }
-        says.mapIndexed { lineIndex, say ->
-            BoardLine(step = stepIndex, lineInStep = lineIndex, lineCount = says.size, text = say)
+        val rawCues: List<LectureCue> = step.cues.filter { it.say.isNotBlank() }
+        val cues = rawCues.ifEmpty {
+            LectureCueSplitter.split(step.narration).map { LectureCue(say = it.say) }
+        }.filter { it.say.isNotBlank() }.ifEmpty {
+            listOf(LectureCue(say = step.narration.ifBlank { step.title }.ifBlank { "第 ${stepIndex + 1} 步" }))
+        }
+        cues.mapIndexed { lineIndex, cue ->
+            BoardLine(
+                step = stepIndex,
+                lineInStep = lineIndex,
+                lineCount = cues.size,
+                text = cue.say,
+                marks = cue.marks
+            )
         }
     }
 
@@ -168,6 +181,8 @@ internal fun LectureReadyPanel(
 internal fun LectureBoardView(
     lesson: LectureLesson,
     tutorTurns: List<LectureTutorTurn>,
+    tutorBusy: Boolean = false,
+    tutorError: String? = null,
     onAskStep: (Int) -> Unit,
     onOpenTeachBack: () -> Unit,
     onOpenInsight: () -> Unit,
@@ -214,6 +229,8 @@ internal fun LectureBoardView(
     var problemTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
     var problemHeight by remember(lesson.createdAt) { mutableIntStateOf(0) }
     var viewportHeight by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    var followUpTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
+    var summaryTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
     val density = LocalDensity.current
 
     val currentLine = lines.getOrNull(cursor)
@@ -226,8 +243,23 @@ internal fun LectureBoardView(
         else -> currentStep + 1
     }
     val currentVisual = steps.getOrNull(currentStep)?.visual
-    val visualForStage = currentVisual?.takeIf { boardReady && canRenderLectureVisual(it) }
+    val visualForStage = currentVisual?.takeIf { boardReady && !finished && canRenderLectureVisual(it) }
     val hasVisual = visualForStage != null
+
+    // 0.4.53：原题题干上的手写圈画——按讲解进度逐步出现（讲过的批注留在题面上）
+    val problemMarksWithLine = remember(lines) {
+        val out = ArrayList<Pair<LectureMark, Int>>()
+        lines.forEachIndexed { li, line ->
+            line.marks.filter { it.target == "problem" && it.text.isNotBlank() }.forEach { m -> out.add(m to li) }
+        }
+        out
+    }
+    val problemMarks = remember(problemMarksWithLine) { problemMarksWithLine.map { it.first } }
+    val activeProblemMarkCount = when {
+        !boardReady -> 0
+        finished -> problemMarks.size
+        else -> problemMarksWithLine.count { it.second <= cursor }
+    }
 
     val showStickyProblem by remember(lesson.createdAt) {
         derivedStateOf { problemTop >= 0 && scroll.value >= problemTop }
@@ -333,13 +365,39 @@ internal fun LectureBoardView(
             cursor += 1
             typed = 0
         } else {
+            // 0.4.53：最后一句讲完进入「课堂小结」，显示关键方法与全课归纳
             playing = false
+            typed = 0
+            cursor = lines.size
         }
+    }
+
+    // 0.4.53：讲完自动滑到课堂小结（关键方法 + 全课归纳）
+    LaunchedEffect(finished, summaryTop) {
+        if (!finished) return@LaunchedEffect
+        delay(340)
+        withFrameNanos { }
+        val top = summaryTop
+        val target = if (top >= 0) {
+            adjustedScrollTarget((top - with(density) { 10.dp.roundToPx() }).coerceAtLeast(0))
+        } else {
+            scroll.maxValue
+        }
+        runCatching { scroll.animateScrollTo(target) }
     }
 
     // 回看：回到顶部重新从「先想一想」开始
     LaunchedEffect(replayTick) {
         if (replayTick > 0) runCatching { scroll.animateScrollTo(0) }
+    }
+
+    // 0.4.52：用户追问 / 没听懂时，自动滚到黑板末尾「老师继续写」的位置，像老师接着往下写
+    LaunchedEffect(tutorTurns.size, tutorBusy, tutorError) {
+        if (tutorTurns.isEmpty() && !tutorBusy && tutorError.isNullOrBlank()) return@LaunchedEffect
+        withFrameNanos { }
+        withFrameNanos { }
+        val target = if (followUpTop >= 0) adjustedScrollTarget(followUpTop) else scroll.maxValue
+        runCatching { scroll.animateScrollTo(target) }
     }
 
     // 0.4.44：文字稿讲到哪，页面就跟到哪（吸顶原题不遮挡当前板书）
@@ -441,6 +499,8 @@ internal fun LectureBoardView(
                 ProblemPlainCard(
                     problem = lesson.problem,
                     p = p,
+                    marks = problemMarks,
+                    activeMarkCount = activeProblemMarkCount,
                     modifier = Modifier
                         .onGloballyPositioned { problemTop = it.positionInParent().y.toInt() }
                         .onSizeChanged { problemHeight = it.height }
@@ -497,7 +557,6 @@ internal fun LectureBoardView(
                             globalStart = stepStart[index] ?: 0,
                             cursor = cursor,
                             typed = typed,
-                            tutorTurns = tutorTurns,
                             p = p,
                             onLineTop = { global, localY -> lineLocalTops[global] = localY }
                         )
@@ -506,9 +565,35 @@ internal fun LectureBoardView(
             }
 
             if (finished) {
-                LectureKeyMethodCard(lesson = lesson, p = p)
-                LectureSummaryCard(lesson = lesson, p = p)
+                Column(
+                    Modifier.fillMaxWidth()
+                        .onGloballyPositioned { summaryTop = it.positionInParent().y.toInt() },
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "✎ 课堂小结",
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp,
+                            color = PencilPen
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("讲完啦，把方法和易错点带走", fontSize = 10.5.sp, color = p.muted)
+                    }
+                    LectureKeyMethodCard(lesson = lesson, p = p)
+                    LectureSummaryCard(lesson = lesson, p = p)
+                }
             }
+
+            // 0.4.52：追问 / 没听懂的回答直接作为新的板书内容继续往下写
+            LectureTutorBoardSection(
+                turns = tutorTurns,
+                busy = tutorBusy,
+                error = tutorError,
+                p = p,
+                modifier = Modifier.onGloballyPositioned { followUpTop = it.positionInParent().y.toInt() }
+            )
             if (steps.isEmpty()) {
                 Text(
                     "这一课没有分步板书，可以直接看下面的关键方法与归纳。",
@@ -526,7 +611,12 @@ internal fun LectureBoardView(
                     .background(p.strongBottom.copy(alpha = 0.99f))
                     .padding(horizontal = 14.dp, vertical = 6.dp)
             ) {
-                ProblemPlainCard(problem = lesson.problem, p = p)
+                ProblemPlainCard(
+                    problem = lesson.problem,
+                    p = p,
+                    marks = problemMarks,
+                    activeMarkCount = activeProblemMarkCount
+                )
             }
         }
 
@@ -624,15 +714,27 @@ internal fun LectureBoardView(
                     contentDescription = if (playing) "暂停" else "播放",
                     tint = p.accent,
                     modifier = Modifier.size(24.dp).clickable {
-                        if (playing) {
+                        if (finished) {
+                            // 讲完后按播放 = 重新回看整节课
                             narrator.stop()
-                            spokenCursor = -1
-                        } else {
-                            // 继续时从当前句开头重新朗读并逐字写出，保证音画同步
+                            cursor = 0
                             typed = 0
                             spokenCursor = -1
+                            boardReady = false
+                            replayTick += 1
+                            animTop = -1
+                            playing = true
+                        } else {
+                            if (playing) {
+                                narrator.stop()
+                                spokenCursor = -1
+                            } else {
+                                // 继续时从当前句开头重新朗读并逐字写出，保证音画同步
+                                typed = 0
+                                spokenCursor = -1
+                            }
+                            playing = !playing
                         }
-                        playing = !playing
                     }
                 )
             }
@@ -687,9 +789,15 @@ private fun speedLabel(speed: Float): String = when (speed) {
     else -> "1.0x"
 }
 
-/** 顶部固定原题（纯文本卡片，不占大块高度）。 */
+/** 顶部固定原题（纯文本卡片，不占大块高度）。0.4.53 支持随讲解在题干上随手圈画。 */
 @Composable
-internal fun ProblemPlainCard(problem: LectureProblem, p: GlassPalette, modifier: Modifier = Modifier) {
+internal fun ProblemPlainCard(
+    problem: LectureProblem,
+    p: GlassPalette,
+    modifier: Modifier = Modifier,
+    marks: List<LectureMark> = emptyList(),
+    activeMarkCount: Int = marks.size
+) {
     Column(
         modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
             .background(p.chipFill)
@@ -700,13 +808,19 @@ internal fun ProblemPlainCard(problem: LectureProblem, p: GlassPalette, modifier
             Text("原题", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = p.accent)
             Spacer(Modifier.width(8.dp))
             Text("先看题面，再跟着板书一步一步推", fontSize = 10.sp, color = p.muted)
+            if (activeMarkCount > 0) {
+                Spacer(Modifier.width(6.dp))
+                Text("✎", fontSize = 11.sp, color = PencilPen)
+            }
         }
         Spacer(Modifier.height(5.dp))
         LatexMathText(
             text = problem.normalizedText,
             dark = p.isDark,
             fontSize = 14.sp,
-            lineHeight = 23.sp
+            lineHeight = 23.sp,
+            marks = marks,
+            activeMarkCount = activeMarkCount
         )
     }
 }
@@ -762,11 +876,9 @@ private fun BoardStepBlock(
     globalStart: Int,
     cursor: Int,
     typed: Int,
-    tutorTurns: List<LectureTutorTurn>,
     p: GlassPalette,
     onLineTop: (Int, Int) -> Unit = { _, _ -> }
 ) {
-    val aiTurns = tutorTurns.filter { it.stepIndex == index && it.role == "ai" }
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(20.dp).clip(CircleShape).background(p.accent), contentAlignment = Alignment.Center) {
@@ -794,32 +906,59 @@ private fun BoardStepBlock(
                 )
             }
         }
+        val allStepMarks = step.cues.flatMap { it.marks }
+        val hasModelMarks = allStepMarks.any { it.text.isNotBlank() }
         if (step.keyPoint.isNotBlank()) {
-            Text(
-                "目标：" + MathPretty.pretty(step.keyPoint),
-                fontSize = 12.sp, lineHeight = 19.sp, color = p.muted
+            // 0.4.53：模型没给批注时，用铅笔在「目标」上自动画重点（不同步骤轮换样式）
+            val keyText = MathPretty.pretty(step.keyPoint)
+            val autoStyle = listOf("wavy", "highlight", "box", "underline", "circle", "double")[index % 6]
+            val keyMarks = if (!hasModelMarks && keyText.isNotBlank()) {
+                listOf(LectureMark(style = autoStyle, text = keyText, target = "line"))
+            } else emptyList()
+            PencilText(
+                text = "目标：$keyText",
+                marks = keyMarks,
+                color = p.muted,
+                fontSize = 12.sp,
+                lineHeight = 19.sp
             )
         }
         if (step.formula.isNotBlank() || step.board.isNotBlank()) {
             Column(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
                     .background(p.codeFill)
-                    .border(1.5.dp, p.accent.copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                    .border(1.5.dp, PencilPenSoft.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
                     .padding(horizontal = 11.dp, vertical = 9.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 if (step.formula.isNotBlank()) {
+                    val formulaMarks = allStepMarks.filter { it.target == "formula" && it.text.isNotBlank() }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("✎", fontSize = 10.5.sp, color = PencilPen)
+                        Spacer(Modifier.width(4.dp))
+                        Text("重点公式", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = PencilPen)
+                    }
+                    // 0.4.52：纯 LaTeX 核心公式按块级公式渲染（支持 \text{中文}，不再显示源码）
                     LatexMathText(
-                        text = step.formula,
+                        text = LatexHtml.formulaMarkdown(step.formula),
                         dark = p.isDark,
                         fontSize = 15.sp,
                         lineHeight = 24.sp,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        marks = formulaMarks,
+                        activeMarkCount = formulaMarks.size
                     )
                 } else {
-                    Text(
-                        MathPretty.pretty(step.board),
-                        fontSize = 13.sp, lineHeight = 21.sp, color = p.text
+                    val boardMarks = allStepMarks.filter { it.target == "board" && it.text.isNotBlank() }
+                    // 0.4.52：板书含 Markdown + 公式，统一交给 KaTeX/Markdown 渲染
+                    LatexMathText(
+                        text = step.board,
+                        dark = p.isDark,
+                        fontSize = 13.sp,
+                        lineHeight = 21.sp,
+                        modifier = Modifier.fillMaxWidth(),
+                        marks = boardMarks,
+                        activeMarkCount = boardMarks.size
                     )
                 }
             }
@@ -827,39 +966,134 @@ private fun BoardStepBlock(
         // 逐句板书：已讲完的整行显示；正在讲的一行严格随文字稿逐字出现，未讲的还不出现
         lines.forEachIndexed { i, line ->
             val global = globalStart + i
+            val lineMarks = line.marks.filter { it.target == "line" || it.target.isBlank() }
             when {
-                global < cursor -> Text(
-                    MathPretty.pretty(line.text),
+                global < cursor -> PencilText(
+                    text = MathPretty.pretty(line.text),
+                    marks = lineMarks,
+                    color = p.text.copy(alpha = 0.9f),
+                    fontSize = 12.5.sp,
+                    lineHeight = 20.sp,
                     modifier = Modifier.onGloballyPositioned {
                         onLineTop(global, it.positionInParent().y.toInt())
                     },
-                    fontSize = 12.5.sp, lineHeight = 20.sp, color = p.text.copy(alpha = 0.9f)
+                    // 已讲完的行直接显示完整批注，不重播「边讲边画」
+                    animateMarks = false
                 )
-                global == cursor -> Text(
-                    text = buildAnnotatedString {
-                        val shown = typed.coerceIn(0, line.text.length)
-                        withStyle(SpanStyle(color = p.text, fontWeight = FontWeight.Medium)) {
-                            append(MathPretty.pretty(line.text.take(shown)))
+                global == cursor -> {
+                    val shown = typed.coerceIn(0, line.text.length)
+                    // 批注随文字稿同步出现：念到该短语才画上
+                    val activeMarks = lineMarks.filter { m ->
+                        val r = findMarkRange(line.text, m)
+                        r != null && shown >= r.last + 1
+                    }
+                    PencilText(
+                        text = MathPretty.pretty(line.text.take(shown)),
+                        marks = activeMarks,
+                        color = p.text,
+                        fontSize = 12.5.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.onGloballyPositioned {
+                            onLineTop(global, it.positionInParent().y.toInt())
                         }
-                    },
-                    modifier = Modifier.onGloballyPositioned {
-                        onLineTop(global, it.positionInParent().y.toInt())
-                    },
-                    fontSize = 12.5.sp, lineHeight = 20.sp
-                )
+                    )
+                }
                 else -> Unit
             }
         }
-        aiTurns.forEach { turn ->
-            Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
-                    .background(p.accent.copy(alpha = 0.10f))
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Text("老师答疑", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = p.accent)
-                Text(turn.text, fontSize = 12.sp, lineHeight = 19.sp, color = p.text)
+    }
+}
+
+/**
+ * 0.4.52：老师追问/重讲时「继续写在黑板上」的区域。
+ * 学生的问题以浅色小签显示，AI 的回答直接按板书（Markdown + LaTeX）继续写在下方，
+ * 等待期间显示「老师正在黑板上继续写…」，出错也在黑板末尾提示。
+ */
+@Composable
+private fun LectureTutorBoardSection(
+    turns: List<LectureTutorTurn>,
+    busy: Boolean,
+    error: String?,
+    p: GlassPalette,
+    modifier: Modifier = Modifier
+) {
+    if (turns.isEmpty() && !busy && error.isNullOrBlank()) return
+    val visible = turns.takeLast(6)
+    Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "✎ 老师继续写",
+                fontFamily = FontFamily.Serif,
+                fontWeight = FontWeight.Bold,
+                fontSize = 15.sp,
+                color = p.accent
+            )
+            Spacer(Modifier.weight(1f))
+            if (busy) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = p.accent)
             }
+        }
+        visible.forEach { turn ->
+            if (turn.role == "user") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    Text(
+                        (if (turn.label.isNotBlank()) "我（${turn.label}）：" else "我：") + turn.text,
+                        fontSize = 11.5.sp,
+                        lineHeight = 18.sp,
+                        color = p.muted,
+                        modifier = Modifier.clip(RoundedCornerShape(10.dp))
+                            .background(p.chipFill)
+                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                    )
+                }
+            } else {
+                Column(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                        .background(p.codeFill)
+                        .border(1.2.dp, p.accent.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 11.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(p.accent))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            turn.label.ifBlank { "板书补充" },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = p.accent
+                        )
+                    }
+                    if (turn.board.isNotBlank()) {
+                        LatexMathText(
+                            text = turn.board,
+                            dark = p.isDark,
+                            fontSize = 13.5.sp,
+                            lineHeight = 22.sp,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (turn.text.isNotBlank() && turn.text.trim() != turn.board.trim()) {
+                        Text(
+                            MathPretty.pretty(turn.text),
+                            fontSize = 12.5.sp,
+                            lineHeight = 20.sp,
+                            color = p.text.copy(alpha = 0.92f)
+                        )
+                    }
+                }
+            }
+        }
+        if (busy && (turns.isEmpty() || turns.lastOrNull()?.role != "ai")) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = p.accent)
+                Spacer(Modifier.width(8.dp))
+                Text("老师正在黑板上继续写…", fontSize = 12.sp, color = p.muted)
+            }
+        }
+        if (!error.isNullOrBlank()) {
+            Text("答疑失败：$error", fontSize = 11.5.sp, lineHeight = 18.sp, color = p.accent)
         }
     }
 }

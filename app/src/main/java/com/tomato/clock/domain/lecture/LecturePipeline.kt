@@ -2,16 +2,20 @@ package com.tomato.clock.domain.lecture
 
 import com.tomato.clock.ai.AiClient
 import com.tomato.clock.ai.AiResult
+import com.tomato.clock.ai.AiStreamEvent
 import com.tomato.clock.ai.AiTaskProfile
 import com.tomato.clock.ai.ChatContent
 import com.tomato.clock.ai.ChatMessage
 import com.tomato.clock.ai.ChatRequest
+import com.tomato.clock.ai.ChatResponse
 import com.tomato.clock.ai.ChatRole
 import com.tomato.clock.ai.InputModality
 import com.tomato.clock.ai.describe
 import com.tomato.clock.ai.web.SearchOutcome
 import com.tomato.clock.ai.web.WebSearchClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -268,6 +272,8 @@ class LecturePipeline(
                         ChatMessage(ChatRole.USER, ChatContent.Text(normalizePrompt(raw, input.subjectHint, input.conversationContext)))
                     ),
                     jsonMode = true,
+                    jsonSchema = LectureJsonSchemas.normalize,
+                    jsonSchemaName = "xike_normalize",
                     temperature = 0.2,
                     maxTokens = 1400,
                     profile = AiTaskProfile.REASONING
@@ -277,26 +283,34 @@ class LecturePipeline(
                     "正在请 AI 重写题目并独立求解",
                     "模型：$modelLabel",
                     onEvent
-                ) { requestJson(normalizeRequest, "题目重写失败", normalizeTimeoutMs, inherited, task = "normalize") }
-                if (normalizeOutcome is JsonOutcome.Ok && normalizeOutcome.obj.str("normalizedText").isBlank()) {
-                    // 0.4.47：schema 校验失败 → 把原始输出与具体缺字段错误带回去重试一次（温度更低）
-                    val issues = listOf("缺少非空字段 normalizedText（完整规范的题干）")
+                ) {
+                    requestJsonStreaming(
+                        normalizeRequest, "题目重写失败", normalizeTimeoutMs, inherited,
+                        task = "normalize", stage = stage, onEvent = onEvent
+                    )
+                }
+                val normalizeIssues = when (val o = normalizeOutcome) {
+                    is JsonOutcome.Ok -> LectureJsonSchemas.validateNormalize(o.obj)
+                    is JsonOutcome.Err -> emptyList()
+                }
+                if (normalizeOutcome is JsonOutcome.Ok && normalizeIssues.isNotEmpty()) {
+                    // 0.4.47/0.4.55：抽取修复后必须过 schema 校验；失败时把原始输出与具体缺字段错误带回去重试一次
                     val rawOut = normalizeOutcome.raw.ifBlank { normalizeOutcome.obj.toString() }
                     activity(
                         LectureStage.NORMALIZE,
-                        "规范题缺少题干，带错误反馈重试",
-                        "缺少 normalizedText 字段 · 第 2 次尝试"
+                        "规范题未通过校验，带错误反馈重试",
+                        normalizeIssues.first().take(60) + " · 第 2 次尝试"
                     )
                     normalizeOutcome = withProgress(
                         stage,
                         "正在按反馈修正规范题",
-                        "缺少 normalizedText 字段，重试第 2 次",
+                        normalizeIssues.first().take(60) + "，重试第 2 次",
                         onEvent
                     ) {
                         requestJson(
                             normalizeRequest, "题目重写失败", normalizeTimeoutMs, inherited,
                             task = "normalize_retry",
-                            extraMessages = feedbackMessages(rawOut, issues)
+                            extraMessages = feedbackMessages(rawOut, normalizeIssues)
                         )
                     }
                 }
@@ -311,6 +325,12 @@ class LecturePipeline(
                 if (normalizedText.isBlank()) {
                     activity(LectureStage.NORMALIZE, "规范题失败：AI 未返回规范题目", failed = true)
                     return fail(stage, "题目重写失败：AI 未返回规范题目", onEvent)
+                }
+                val finalNormalizeIssues = LectureJsonSchemas.validateNormalize(normalizedObj)
+                if (finalNormalizeIssues.isNotEmpty()) {
+                    val msg = "题目重写失败：" + finalNormalizeIssues.joinToString("；")
+                    activity(LectureStage.NORMALIZE, "规范题未通过 schema 校验", msg.take(160), failed = true)
+                    return fail(stage, msg, onEvent)
                 }
                 val built = LectureProblem(
                     title = normalizedObj.str("title").ifBlank { fallbackTitle(normalizedText) },
@@ -522,6 +542,8 @@ class LecturePipeline(
                     val firstRequest = ChatRequest(
                         messages = promptMessages,
                         jsonMode = true,
+                        jsonSchema = LectureJsonSchemas.prepare,
+                        jsonSchemaName = "xike_prepare",
                         temperature = 0.35,
                         maxTokens = 3200,
                         profile = AiTaskProfile.REASONING
@@ -536,22 +558,35 @@ class LecturePipeline(
                         "正在生成整课大纲与前 3 步分镜",
                         "模型：$modelLabel" + if (attempt > 0) " · 重试第 2 次" else "",
                         onEvent
-                    ) { requestJson(firstRequest, "备课失败", prepareTimeoutMs, inherited, task = "prepare") }) {
+                    ) {
+                        if (attempt == 0) {
+                            requestJsonStreaming(
+                                firstRequest, "备课失败", prepareTimeoutMs, inherited,
+                                task = "prepare", stage = stage, onEvent = onEvent
+                            )
+                        } else {
+                            requestJson(firstRequest, "备课失败", prepareTimeoutMs, inherited, task = "prepare")
+                        }
+                    }) {
                         is JsonOutcome.Ok -> {
                             planObj = r.obj
                             firstSteps = parseSteps(r.obj.array("steps"))
-                            if (firstSteps.size < 3) {
-                                // 0.4.47：schema 校验失败——记录原始输出与具体问题，下一轮带反馈重试
+                            // 0.4.55：解析/修复成功后仍走完整 schema 校验（字段缺失/类型错误都算不合格）
+                            val schemaIssues = LectureJsonSchemas.validatePrepare(r.obj, minSteps = 3)
+                            if (firstSteps.size < 3 || schemaIssues.isNotEmpty()) {
                                 feedbackRaw = r.raw.ifBlank { r.obj.toString() }
                                 feedbackIssues = buildList {
-                                    add("steps 有效步骤不足 3 步（当前 ${firstSteps.size} 步），每步 title、narration 都不能为空")
+                                    addAll(schemaIssues.ifEmpty {
+                                        listOf("steps 有效步骤不足 3 步（当前 ${firstSteps.size} 步），每步 title、narration 都不能为空")
+                                    })
                                     val outlineCount = parseOutline(r.obj.array("outline")).size
                                     if (outlineCount < 3) add("outline 不足 3 条（当前 $outlineCount 条）")
                                 }
                                 activity(
                                     LectureStage.PREPARE,
-                                    "首段有效步骤不足（${firstSteps.size} 步）",
-                                    if (attempt == 0) "自动重试一次" else "重试后仍不足",
+                                    if (firstSteps.size < 3) "首段有效步骤不足（${firstSteps.size} 步）"
+                                    else "首段未通过校验（${feedbackIssues.first().take(40)}）",
+                                    if (attempt == 0) "自动重试一次" else "重试后仍不合格",
                                     failed = attempt > 0
                                 )
                             }
@@ -629,6 +664,8 @@ class LecturePipeline(
                         )
                     ),
                     jsonMode = true,
+                    jsonSchema = LectureJsonSchemas.continuation,
+                    jsonSchemaName = "xike_continue",
                     temperature = 0.35,
                     maxTokens = 3200,
                     profile = AiTaskProfile.REASONING
@@ -656,16 +693,16 @@ class LecturePipeline(
                     ) { requestJson(request, "续写分镜失败", prepareTimeoutMs, inherited, task = "continue") }) {
                         is JsonOutcome.Ok -> {
                             accepted = parseSteps(r.obj.array("steps")).take(batch.size)
-                            if (accepted.isEmpty()) {
+                            val issues = LectureJsonSchemas.validateSteps(r.obj, minSteps = 1)
+                            if (accepted.isEmpty() || (issues.isNotEmpty() && issues.any { it.contains("缺少") })) {
                                 continueFeedbackRaw = r.raw.ifBlank { r.obj.toString() }
-                                continueFeedbackIssues = listOf(
-                                    "steps 为空或每步缺少非空的 title / narration；本段必须返回 ${batch.size} 步，标题依次为：" +
-                                        batch.joinToString("、")
-                                )
+                                continueFeedbackIssues = (issues.ifEmpty {
+                                    listOf("steps 为空或每步缺少非空的 title / narration")
+                                }) + "本段必须返回 ${batch.size} 步，标题依次为：" + batch.joinToString("、")
                                 activity(
                                     LectureStage.PREPARE,
-                                    "续写未返回有效步骤",
-                                    if (continueAttempt == 0) "自动重试一次" else "重试后仍为空",
+                                    "续写未通过校验",
+                                    if (continueAttempt == 0) "自动重试一次" else "重试后仍未通过",
                                     failed = continueAttempt > 0
                                 )
                             }
@@ -1085,7 +1122,9 @@ class LecturePipeline(
         timeoutMs: Long = 0L,
         model: com.tomato.clock.ai.AiModelSelection? = null,
         task: String = prefix,
-        extraMessages: List<ChatMessage> = emptyList()
+        extraMessages: List<ChatMessage> = emptyList(),
+        /** 流式路径已经拿到过模型输出时，回退不再重打一次 json_object，直接走纯文本修复 */
+        skipJsonMode: Boolean = false
     ): JsonOutcome {
         val timeoutMessage = prefix + "：AI 响应超时（" + (timeoutMs / 1000) + " 秒），请重试或换一个更快的模型"
         // 讲题固定继承原对话模型：每个阶段都带同一个局部快照，和之后全局模型选择无关。
@@ -1127,15 +1166,15 @@ class LecturePipeline(
             return null
         }
 
-        // 1) JSON Mode 主路径
-        val first = try {
+        // 1) JSON Mode 主路径（流式回退且已有输出时跳过）
+        val first: AiResult<JsonObject>? = if (skipJsonMode) null else try {
             withDeadline(timeoutMs) { aiClient.completeJsonObject(bound) }
         } catch (_: TimeoutCancellationException) {
             return JsonOutcome.Err(timeoutMessage)
         } catch (t: Throwable) {
             AiResult.Failure.Network(t)
         }
-        when (first) {
+        if (first != null) when (first) {
             is AiResult.Success -> return JsonOutcome.Ok(first.data, first.data.toString())
             is AiResult.Failure.Parse -> accept(first.raw, "jsonMode")?.let { return it }
             is AiResult.Failure -> Unit
@@ -1153,7 +1192,7 @@ class LecturePipeline(
             is AiResult.Success -> accept(retry.data.content, "plain")?.let { return it }
             is AiResult.Failure -> {
                 // 首次不是解析失败（网络/鉴权/额度等）时，沿用原有错误语义
-                if (first !is AiResult.Failure.Parse) {
+                if (skipJsonMode || first !is AiResult.Failure.Parse) {
                     return JsonOutcome.Err(prefix + "：" + retry.describe(), lastRaw, lastKind)
                 }
             }
@@ -1219,6 +1258,152 @@ class LecturePipeline(
             else -> "AI 返回内容不是合法 JSON（$kind）"
         }
         return JsonOutcome.Err(msg, lastRaw, kind)
+    }
+
+    /**
+     * 0.4.56：SSE 流式 JSON 请求（规范题 / 备课首段）。
+     *  - 模型边吐 token 边用 [LectureStreamPreview] 解析半截 JSON，通过 [LectureEvent.Partial] 实时渲染；
+     *  - 流结束后仍走完整的 [JsonResilience] 抽取修复 + schema 校验（由调用方执行）；
+     *  - 流式不受支持/失败/输出无法解析时自动回退现有非流式 [requestJson]，不影响兼容性。
+     */
+    private suspend fun requestJsonStreaming(
+        request: ChatRequest,
+        prefix: String,
+        timeoutMs: Long = 0L,
+        model: com.tomato.clock.ai.AiModelSelection? = null,
+        task: String = prefix,
+        stage: LectureStage,
+        onEvent: (LectureEvent) -> Unit
+    ): JsonOutcome {
+        val timeoutMessage = prefix + "：AI 响应超时（" + (timeoutMs / 1000) + " 秒），请重试或换一个更快的模型"
+        val bound = if (model != null) request.copy(modelSelection = model) else request
+        val modelLabel = model?.model?.takeIf { it.isNotBlank() }
+            ?: runCatching { aiClient.currentModelName() }.getOrDefault("").ifBlank { "自动" }
+        val raw = StringBuilder()
+        var lastEmitted = 0
+        fun emitPreview(force: Boolean) {
+            val text = raw.toString()
+            if (text.isBlank()) return
+            if (!force && text.length - lastEmitted < 36) return
+            lastEmitted = text.length
+            val preview = LectureStreamPreview.parse(stage, text)
+            onEvent(
+                LectureEvent.Partial(
+                    stage = stage,
+                    title = preview.title,
+                    body = preview.body,
+                    lines = preview.lines,
+                    receivedChars = text.length
+                )
+            )
+        }
+
+        var streamResult: AiResult<ChatResponse> = AiResult.Failure.Disabled
+        var thrown: Throwable? = null
+        var contentDeltas = 0
+        val streamStart = System.currentTimeMillis()
+        val result: AiResult<ChatResponse>? = try {
+            withDeadline(timeoutMs) {
+                coroutineScope {
+                    val events = Channel<AiStreamEvent>(Channel.UNLIMITED)
+                    val job = launch {
+                        val r = try {
+                            aiClient.completeStream(bound) { ev -> events.send(ev) }
+                        } catch (t: Throwable) {
+                            if (t is CancellationException) throw t
+                            thrown = t
+                            AiResult.Failure.Network(t)
+                        }
+                        streamResult = r
+                        events.close()
+                    }
+                    for (ev in events) {
+                        if (ev is AiStreamEvent.Content) {
+                            contentDeltas++
+                            raw.append(ev.delta)
+                            emitPreview(false)
+                        }
+                    }
+                    job.join()
+                    streamResult
+                }
+            }
+        } catch (_: TimeoutCancellationException) {
+            return JsonOutcome.Err(timeoutMessage)
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            thrown = t
+            null
+        }
+
+        // 诊断日志：便于真机排查「流式是否生效 / 为什么回退」；不记录题目与 Key
+        runCatching {
+            android.util.Log.w(
+                "LectureStream",
+                "task=$task stream done chars=${raw.length} deltas=$contentDeltas " +
+                    "result=${result?.let { it.javaClass.simpleName }} cost=${System.currentTimeMillis() - streamStart}ms"
+            )
+        }
+        if (thrown != null) {
+            runCatching {
+                android.util.Log.w("LectureStream", "task=$task stream threw ${thrown?.message}; fallback non-stream")
+            }
+            // 非流式路径与旧行为一致：结构化请求会做完整抽取修复/反馈重试
+            return requestJson(bound, prefix, timeoutMs, model, task)
+        }
+        val okResult = result as? AiResult.Success
+        val failureParseRaw = (result as? AiResult.Failure.Parse)?.raw.orEmpty()
+        val rawText = raw.toString().ifBlank { okResult?.data?.content.orEmpty() }.ifBlank { failureParseRaw }
+        if (rawText.isNotBlank()) {
+            if (raw.isEmpty()) raw.append(rawText)
+            emitPreview(true)
+            when (val parsed = com.tomato.clock.ai.JsonResilience.parseObject(rawText)) {
+                is com.tomato.clock.ai.JsonResilience.Result.Ok -> {
+                    if (parsed.repaired) {
+                        com.tomato.clock.ai.AiJsonLog.record(
+                            task, modelLabel,
+                            parsed.repairs.joinToString("+").ifBlank { "repaired" },
+                            "流式输出抽取修复后解析成功", rawText
+                        )
+                    }
+                    return JsonOutcome.Ok(parsed.obj, rawText, parsed.repaired, parsed.repairs)
+                }
+                is com.tomato.clock.ai.JsonResilience.Result.Failed -> {
+                    com.tomato.clock.ai.AiJsonLog.record(
+                        task, modelLabel, parsed.kind.label,
+                        "流式输出解析失败，回退非流式修复：" + parsed.message, rawText
+                    )
+                    // JSON Mode 已尝试过（流式），回退直接走纯文本修复，不再重复请求一次 json_object
+                    return requestJson(bound, prefix, timeoutMs, model, task, skipJsonMode = true)
+                }
+            }
+        }
+        val failure = result as? AiResult.Failure
+        // 明确不支持流式 / 协议类 400 / 空内容 / 解析失败 → 回退非流式
+        val fallbackToNonStream = failure == null ||
+            failure is AiResult.Failure.Disabled ||
+            failure is AiResult.Failure.Unsupported ||
+            failure is AiResult.Failure.Parse ||
+            (failure is AiResult.Failure.Network && looksLikeStreamUnsupported(failure.cause?.message.orEmpty()))
+        if (fallbackToNonStream) {
+            runCatching {
+                android.util.Log.w(
+                    "LectureStream",
+                    "task=$task fallback non-stream: ${failure?.describe() ?: "malformed/empty"}"
+                )
+            }
+            return requestJson(bound, prefix, timeoutMs, model, task)
+        }
+        val err = failure as AiResult.Failure
+        return JsonOutcome.Err(prefix + "：" + err.describe(), "", "")
+    }
+
+    /** 流式协议不被网关支持时的典型错误（HTTP 400/404/405/501 或明确提及 stream/SSE/response_format）。 */
+    private fun looksLikeStreamUnsupported(message: String): Boolean {
+        val m = message.lowercase()
+        return m.contains("http 400") || m.contains("http 404") || m.contains("http 405") ||
+            m.contains("http 501") || m.contains("stream") || m.contains("sse") ||
+            m.contains("response_format") || m.contains("unsupported")
     }
 
     /**
@@ -1340,8 +1525,8 @@ class LecturePipeline(
             appendLine("6. 最后收束：回到题目本身给出清晰结论，并提炼可迁移的方法或套路。")
             appendLine("7. 共 5–8 个教学步骤，顺序为：读题 → 拆解/搭桥 → 分步推理（可多步）→ 易错点 → 总结。")
             appendLine("8. narration 是朗读稿：用自然口语的中文，像老师面对面对学生说话。不能出现 LaTeX、星号、井号、竖线等 Markdown/公式符号，不要念生硬的符号串；公式用中文读法，例如「x 的平方减四 x 加三」「二分之一」。每步 60–140 字，适合直接 TTS 朗读。")
-            appendLine("""9. board 是给屏幕「看」的板书：Markdown 文本，可含行内公式 ${'$'}...${'$'} 与块级公式 ${'$'}${'$'}...${'$'}${'$'}（LaTeX），也可用 \\(...\\) 行内公式。公式要与 narration 对应，常用 \frac、\sqrt、^、_、\le、\ge、\in、\times 等简单命令，不要用 \begin{aligned} 等复杂环境。不要整段重复朗读稿。""")
-            appendLine("10. formula 是本步核心公式的纯 LaTeX（不要带 ${'$'} 定界符），没有则留空字符串。")
+            appendLine("""9. board 是给屏幕「看」的板书：Markdown 文本，可含行内公式 ${'$'}...${'$'} 与块级公式 ${'$'}${'$'}...${'$'}${'$'}（LaTeX），也可用 \\(...\\) 行内公式。公式要与 narration 对应，常用 \frac、\sqrt、^、_、\le、\ge、\in、\times 等简单命令，不要用 \begin{aligned} 等复杂环境。公式里如果要写中文，必须用 \text{中文} 包住。不要整段重复朗读稿。""")
+            appendLine("10. formula 只放本步一行核心公式的纯 LaTeX（不要带 ${'$'} 定界符、不要写 Markdown 粗体/列表、不要写题目选项或整段中文说明；公式里需要中文时用 \text{...}），没有则留空字符串。")
             appendLine("11. 顶层 scene 是整节课共用的基础图，只放题目本来就有的对象；没有几何图形就省略 scene。")
             appendLine("""   - 平面：{"dim":2,"points":[{"id":"A","x":0,"y":0,"label":"A"},{"id":"B","x":4,"y":0,"label":"B"}],"lines":[{"id":"AB","from":"A","to":"B"}]}""")
             appendLine("""   - 立体：{"dim":3,"points":[{"id":"A","x":0,"y":0,"z":0,"label":"A"},{"id":"A1","x":0,"y":0,"z":4,"label":"A₁"}],"lines":[{"id":"AA1","from":"A","to":"A1","style":"dashed"}],"polygons":[{"id":"f1","points":["A","B","C"]}]}""")
@@ -1355,6 +1540,11 @@ class LecturePipeline(
             appendLine("""     作垂线 {"op":"perpendicular","id":"h","through":"A","of":["B","C"]}；求交点 {"op":"intersect","id":"F","line":"l1","of":["D","E"]}；垂足 {"op":"foot","id":"H","from":"A","line":"BC"}；""")
             appendLine("""     连线 {"op":"segment","id":"AF","from":"A","to":"F","style":"dashed"}；填充面 {"op":"polygon","id":"f2","ids":["A","B","C"]}；角标记 {"op":"angle","id":"a1","vertex":"B","of":["A","C"],"label":"90°"}。""")
             appendLine("   - focus 写这一句要重点强调的对象 id（点、线、面、角），这一句念到就亮起来；没有就留空数组。")
+            appendLine("   - marks：这一句念到时老师同步用铅笔在黑板/题干上做的批注（0–2 条，只标重点句，全课轮换不同样式）。格式：")
+            appendLine("""     {"style":"wavy","text":"要标注的原文片段","note":"关键条件","target":"problem"}""")
+            appendLine("     * style 从 wavy（波浪线）/ box（框出）/ circle（圈出）/ highlight（荧光笔）/ underline（下划线）/ double（双下划线）中轮换使用，增强手写课堂感，不要全课只用一种。")
+            appendLine("     * target=\"problem\"：在【规范题干】原文里原样复制要圈画的连续片段（如 \"x→0\" 或 \"x \\\\to 0\"、\"定义域\"、\"最大值\"），比如念到「圈出关键条件 x 趋于 0」时就把题干里的 x→0 圈出来；target=\"line\"：text 必须是本句 say 中连续出现的短语；target=\"formula\"：text 必须是本步 formula 中的一段；target=\"board\"：text 在本步 board 中。")
+            appendLine("     * note 是短旁批（如「关键条件」「易错」「核心公式」，不超过 6 字），可留空；第一步（读题）至少给 1 个 target=\"problem\" 的批注，把关键条件直接标在题干上。")
             appendLine("   - 一步给 3–6 句 cues，各句 say 连起来要覆盖该步 narration 的完整内容，顺序一致。")
             appendLine("13. 立体几何题必须用 dim=3 的 scene；讲截面或某个平面时用 polygon op 生成面并 focus 它，不要退回 visual 的 geometry。")
             appendLine("""14. 函数题含参数（a、b、c、k、m 等）时，在该步给 params：[{"name":"a","value":1,"min":-5,"max":5,"step":0.5}]，expression 直接用参数名写（如 a*x^2+b*x+c），前端会生成滑块实时重画，禁止把系数写死。""")
@@ -1418,9 +1608,10 @@ class LecturePipeline(
             appendLine("2. 每步都要有 title、narration、board、formula、estimatedSeconds、keyPoint、visual；每步 cues 3–6 句，或给足以自动切句的完整 narration。")
             appendLine("3. narration 用自然口语中文，不出现 Markdown/LaTeX；公式用中文读法。board 可用 Markdown 和 $ 行内公式。")
             appendLine("4. cues 的 ops 只能引用原 scene 已有的 id 或前文已经构造出的 id，不能重定义坐标；focus 用同一对象 id。沿用上一段教学语气。")
+            appendLine("4.1 cues 每句可带 marks 手写批注（0–2 条，只标重点）：[{\"style\":\"wavy|box|circle|highlight|underline|double\",\"text\":\"原文片段\",\"note\":\"关键条件\",\"target\":\"problem|line|formula|board\"}]；target=problem 时 text 必须原样复制自【规范题干】，target=line 时必须是本句 say 的连续子串，样式轮换使用。")
             appendLine("5. 最后一步必须是收束/总结；若本次包含大纲最后一步，要明确回到题目给出结论并提炼方法。")
             appendLine("6. 【硬性约束】只返回一个合法 JSON 对象；禁止围栏（```）、禁止解释文字、禁止调用工具；字段名与下方示例一致。格式：")
-            appendLine("""{"steps":[{"title":"","narration":"","board":"","formula":"","estimatedSeconds":20,"keyPoint":"","cues":[{"say":"","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}]}""")
+            appendLine("""{"steps":[{"title":"","narration":"","board":"","formula":"","estimatedSeconds":20,"keyPoint":"","cues":[{"say":"","ops":[],"focus":[],"marks":[]}],"params":[],"visual":{"type":"none"}}]}""")
         }
     }
 
@@ -1474,11 +1665,15 @@ class LecturePipeline(
         } catch (_: Throwable) {
             LectureVisual()
         }
+        val (board, formula) = normalizeStepBoardFormula(
+            board = item.str("board"),
+            formula = item.str("formula")
+        )
         return LectureStep(
             title = title.take(60),
             narration = narration,
-            board = item.str("board").trim(),
-            formula = item.str("formula").trim(),
+            board = board,
+            formula = formula,
             visual = visual,
             estimatedSeconds = seconds,
             keyPoint = item.str("keyPoint").trim().take(80),
@@ -1613,23 +1808,43 @@ class LecturePipeline(
             appendLine()
             appendLine("【要求】")
             appendLine("1. say：给学生的口头回答，2–4 句自然口语中文，像面对面说话，60–140 字；不能出现 LaTeX、Markdown 符号；公式用中文读法。")
-            appendLine("2. board：可选的板书补充（Markdown 文本，可用 \$行内公式\$ 或 \$\$块级公式\$\$），没有就给空字符串。")
+            appendLine("2. board：要直接续写在黑板上的内容（必填，不要留空）：用 Markdown + \$行内公式\$ 或 \$\$块级公式\$\$ 写出回答的推导步骤、关键公式或要点，像老师接着往黑板下面写；公式里的中文用 \\text{...} 包住，中文解释放在公式外；不要照抄 say 的口头话，也不要只写一句空话。")
             appendLine("3. 数学必须正确；不确定就说明不确定，不要编造。")
             appendLine("4. 只输出合法 JSON：{\"say\":\"...\",\"board\":\"...\"}")
         }
         val request = ChatRequest(
             messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
             jsonMode = true,
+            jsonSchema = LectureJsonSchemas.followUp,
+            jsonSchemaName = "xike_followup",
             temperature = 0.4,
             maxTokens = 1200,
             profile = AiTaskProfile.FAST
         )
-        return when (val out = requestJson(request, "答疑失败", 35_000L, model, task = "followUp")) {
+        var out = requestJson(request, "答疑失败", 35_000L, model, task = "followUp")
+        // 0.4.55：schema 校验失败（缺 say/board）带错误反馈重试一次，不直接让用户看到失败
+        if (out is JsonOutcome.Ok) {
+            val issues = LectureJsonSchemas.validateFollowUp(out.obj)
+            if (issues.isNotEmpty()) {
+                val rawOut = out.raw.ifBlank { out.obj.toString() }
+                out = requestJson(
+                    request, "答疑失败", 35_000L, model, task = "followUp_retry",
+                    extraMessages = feedbackMessages(rawOut, issues)
+                )
+            }
+        }
+        return when (out) {
             is JsonOutcome.Ok -> {
+                val finalIssues = LectureJsonSchemas.validateFollowUp(out.obj)
                 val say = runCatching { out.obj.str("say") }.getOrNull().orEmpty().trim()
                 val board = runCatching { out.obj.str("board") }.getOrNull().orEmpty().trim()
-                if (say.isBlank()) Result.failure(IllegalStateException("AI 没有给出有效回复"))
-                else Result.success(LectureFollowUpReply(say = say, board = board))
+                if (finalIssues.isNotEmpty() && say.isBlank()) {
+                    Result.failure(IllegalStateException("AI 没有给出有效回复（" + finalIssues.joinToString("；") + "）"))
+                } else if (say.isBlank()) {
+                    Result.failure(IllegalStateException("AI 没有给出有效回复"))
+                } else {
+                    Result.success(LectureFollowUpReply(say = say, board = board))
+                }
             }
             is JsonOutcome.Err -> Result.failure(IllegalStateException(out.message))
         }
@@ -1654,6 +1869,8 @@ class LecturePipeline(
         val request = ChatRequest(
             messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
             jsonMode = true,
+            jsonSchema = LectureJsonSchemas.variant,
+            jsonSchemaName = "xike_variant",
             temperature = 0.5,
             maxTokens = 1400,
             profile = AiTaskProfile.REASONING
@@ -1698,6 +1915,8 @@ class LecturePipeline(
         val request = ChatRequest(
             messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
             jsonMode = true,
+            jsonSchema = LectureJsonSchemas.teachBackJudge,
+            jsonSchemaName = "xike_teachback_judge",
             temperature = 0.3,
             maxTokens = 700,
             profile = AiTaskProfile.FAST
@@ -1737,6 +1956,8 @@ class LecturePipeline(
         val request = ChatRequest(
             messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
             jsonMode = true,
+            jsonSchema = LectureJsonSchemas.teachBackCompose,
+            jsonSchemaName = "xike_teachback_compose",
             temperature = 0.5,
             maxTokens = 1200,
             profile = AiTaskProfile.FAST
@@ -1940,6 +2161,33 @@ class LecturePipeline(
             (el as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         }.take(8)
     }
+}
+
+/**
+ * 0.4.52：清洗模型的 board / formula 字段。
+ * 模型偶尔把整段题目/带 Markdown 粗体的板书塞进 formula，导致被当成 LaTeX 源码显示；
+ * 这里去掉 formula 的多余 $ 定界符，发现它是 Markdown 板书时迁移到 board 并清空 formula。
+ */
+internal fun normalizeStepBoardFormula(board: String, formula: String): Pair<String, String> {
+    val b = board.trim()
+    var f = formula.trim()
+    if (f.isEmpty()) return b to ""
+    f = f.removeSurrounding("$$")
+        .removeSurrounding("$")
+        .removeSurrounding("\\(", "\\)")
+        .removeSurrounding("\\[", "\\]")
+        .trim()
+    val markdownBlock = f.contains("**") ||
+        Regex("""(^|\n)\s*(?:[-*•]|#{1,3})\s""").containsMatchIn(f)
+    if (markdownBlock) {
+        val merged = when {
+            b.isBlank() -> f
+            b.contains(f) -> b
+            else -> b + "\n\n" + f
+        }
+        return merged to ""
+    }
+    return b to f
 }
 
 /** 0.4.25：读题结构化输出提示词——只转写、不解答、不补全，看不清处用 [?] 标注并列入 unsure。 */

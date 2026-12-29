@@ -14,6 +14,12 @@ class LectureCheckpoint internal constructor() {
     internal var problem: LectureProblem? = null
     internal var normalizeNote: String = ""
 
+    // 0.4.34：独立复算校验断点
+    internal var verifyDone: Boolean = false
+    internal var verifyStatus: LectureVerifyStatus = LectureVerifyStatus.UNKNOWN
+    internal var verifyNote: String = ""
+    internal var verifySecond: String = ""
+
     internal var retrieveDone: Boolean = false
     internal var sources: List<LectureSource> = emptyList()
     internal var retrievalNote: String = ""

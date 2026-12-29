@@ -22,9 +22,19 @@ class LectureNarrator(context: Context) {
 
     private var player: MediaPlayer? = null
     private var failures = 0
+    /** 0.4.30：已合成的语音片段缓存（按台词），支持后台预取下一句，消除句间加载延迟 */
+    private val clipCache = java.util.concurrent.ConcurrentHashMap<String, VoiceClip>()
 
     var onSystemReady: ((Boolean) -> Unit)? = null
     var onSystemDone: ((String) -> Unit)? = null
+
+    /** 0.4.27：朗读倍速；云端片段与系统 TTS 同步生效，正在播的片段立即变速 */
+    var speed: Float = 1f
+        set(value) {
+            field = value.coerceIn(0.5f, 3.0f)
+            system.speed = field
+            runCatching { player?.setPlaybackParams(android.media.PlaybackParams().setSpeed(field)) }
+        }
 
     init {
         system.onReady = { ok -> onSystemReady?.invoke(ok) }
@@ -38,10 +48,20 @@ class LectureNarrator(context: Context) {
 
     /** 合成一句；失败返回 null（播放器改用系统 TTS），连续两次失败就不再尝试云端 */
     suspend fun clip(say: String): VoiceClip? {
+        clipCache[say]?.let { return it }
         if (!cloudAvailable) return null
         val result = withTimeoutOrNull(15_000L) { cloud.synthesize(say) }
-        if (result == null) failures += 1 else failures = 0
+        if (result == null) failures += 1 else {
+            failures = 0
+            clipCache[say] = result
+        }
         return result
+    }
+
+    /** 0.4.30：后台预取下一句语音（双缓冲），当前句播放期间提前合成，衔接更顺滑 */
+    suspend fun prefetch(say: String) {
+        if (say.isBlank() || clipCache.containsKey(say) || !cloudAvailable) return
+        withTimeoutOrNull(15_000L) { cloud.synthesize(say) }?.let { clipCache[say] = it }
     }
 
     fun playClip(clip: VoiceClip, onDone: () -> Unit): Boolean {
@@ -50,6 +70,8 @@ class LectureNarrator(context: Context) {
             val mp = MediaPlayer()
             mp.setDataSource(clip.file.absolutePath)
             mp.prepare()
+            // 0.4.27：按当前倍速播放（API 23+；失败保持原速，不影响讲解）
+            runCatching { mp.setPlaybackParams(android.media.PlaybackParams().setSpeed(speed)) }
             mp.setOnCompletionListener {
                 handler.post { onDone() }
             }

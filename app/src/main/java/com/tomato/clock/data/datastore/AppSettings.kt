@@ -51,5 +51,11 @@ data class AppSettings(
     val updateAutoCheck: Boolean = true,
     val updateMirrorFirst: Boolean = true,
     val updateLastCheckAt: Long = 0,
-    val updateLastNotifiedVersion: String = ""
+    val updateLastNotifiedVersion: String = "",
+    /** 0.4.26：讲题读题专用模型名（留空 = 跟随会话模型）；读图能力通常与聊天模型不同 */
+    val lectureReadModel: String = "",
+    /** 0.4.27：AI 讲题朗读倍速（0.5–3.0） */
+    val lectureSpeed: Float = 1f,
+    /** 0.4.28：用户已在厂商自启动页面确认开启 */
+    val autostartConfirmed: Boolean = false
 )

@@ -2,6 +2,12 @@ package com.tomato.clock.ui.screens.lecture
 
 import android.graphics.Paint
 import android.graphics.Typeface
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -9,11 +15,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -48,19 +56,38 @@ fun LectureSceneCanvas(
     heightDp: Int = 208
 ) {
     val palette = rememberGlassPalette()
+    // 0.4.28：焦点呼吸动画，让「念到哪、亮到哪」有柔和的呼吸感而不是死板的静态高亮
+    val transition = rememberInfiniteTransition(label = "scene-pulse")
+    val pulse by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulse"
+    )
     Box(
         modifier = modifier.fillMaxWidth().height(heightDp.dp)
             .clip(RoundedCornerShape(16.dp)).background(palette.codeFill)
     ) {
         Canvas(Modifier.fillMaxWidth().height(heightDp.dp)) {
-            drawScene(state, focus.toSet(), newIds, growth.coerceIn(0f, 1f), palette)
+            drawScene(state, focus.toSet(), newIds, growth.coerceIn(0f, 1f), pulse, palette)
         }
     }
 }
 
+/** 缓出曲线：让新对象「先快后慢」地生长，观感比线性匀速柔和得多。 */
+internal fun easeOutCubic(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    val inv = 1f - x
+    return 1f - inv * inv * inv
+}
+
 private fun DrawScope.drawScene(
-    state: SceneState, focus: Set<String>, newIds: Set<String>, growth: Float, p: GlassPalette
+    state: SceneState, focus: Set<String>, newIds: Set<String>, growth: Float, pulse: Float, p: GlassPalette
 ) {
+    val g = easeOutCubic(growth)
     val visible = state.points.values.filter { !it.aux }
     if (visible.isEmpty()) return
     val w = size.width
@@ -99,36 +126,63 @@ private fun DrawScope.drawScene(
         drawLine(grid, Offset(left, top + (bottom - top) * i / 5f), Offset(right, top + (bottom - top) * i / 5f), 1.dp.toPx())
     }
 
-    // 面：半透明填充（立体截面、平面区域）
+    // 面：半透明渐变填充（立体截面、平面区域），焦点面更亮
     state.polygons.values.forEach { poly ->
         val pts = poly.points.mapNotNull { state.points[it] }.filter { !it.aux }
         if (pts.size < 3) return@forEach
         val isFocus = poly.id in focus
-        val alpha = (if (isFocus) 0.34f else 0.20f) * (if (poly.id in newIds) growth else 1f)
+        val alpha = (if (isFocus) 0.34f else 0.20f) * (if (poly.id in newIds) g else 1f)
         val path = Path()
-        pts.forEachIndexed { i, pt ->
-            val x = sx(pt.x); val y = sy(pt.y)
-            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        val screenPts = pts.map { Offset(sx(it.x), sy(it.y)) }
+        screenPts.forEachIndexed { i, off ->
+            if (i == 0) path.moveTo(off.x, off.y) else path.lineTo(off.x, off.y)
         }
         path.close()
-        drawPath(path, if (isFocus) p.accent.copy(alpha = alpha) else p.accent.copy(alpha = alpha * 0.7f))
+        if (isFocus) {
+            val top = screenPts.minByOrNull { it.y } ?: screenPts[0]
+            val bottom = screenPts.maxByOrNull { it.y } ?: screenPts[0]
+            drawPath(
+                path,
+                Brush.linearGradient(
+                    colors = listOf(p.accent.copy(alpha = alpha), p.accent.copy(alpha = alpha * 0.16f)),
+                    start = top,
+                    end = bottom
+                )
+            )
+        } else {
+            drawPath(path, p.accent.copy(alpha = alpha * 0.7f))
+        }
         drawPath(
             path,
-            color = p.accent.copy(alpha = (if (isFocus) 0.9f else 0.55f)),
-            style = Stroke(width = if (isFocus) 2.dp.toPx() else 1.2.dp.toPx())
+            color = p.accent.copy(alpha = (if (isFocus) 0.92f else 0.55f)),
+            style = Stroke(width = if (isFocus) 2.2.dp.toPx() else 1.2.dp.toPx())
         )
     }
 
     // 圆
     state.circles.values.forEach { circle ->
         val c = state.points[circle.center] ?: return@forEach
-        val grow = if (circle.id in newIds) growth else 1f
+        val grow = if (circle.id in newIds) g else 1f
         val r = (circle.radius * scale).toFloat() * grow
         if (r < 0.5f) return@forEach
         val isFocus = circle.id in focus
+        val center = Offset(sx(c.x), sy(c.y))
+        // 0.4.28：焦点圆加呼吸光晕与淡填充，讲解对象更醒目
+        if (isFocus) {
+            drawCircle(
+                color = p.accent.copy(alpha = 0.10f + 0.12f * pulse),
+                radius = r * (1.06f + 0.05f * pulse),
+                center = center
+            )
+            drawCircle(
+                color = p.accent.copy(alpha = 0.08f),
+                radius = r,
+                center = center
+            )
+        }
         drawCircle(
             color = p.accent.copy(alpha = if (isFocus) 0.95f else 0.7f),
-            radius = r, center = Offset(sx(c.x), sy(c.y)),
+            radius = r, center = center,
             style = Stroke(width = if (isFocus) 2.6.dp.toPx() else 1.8.dp.toPx())
         )
     }
@@ -137,7 +191,7 @@ private fun DrawScope.drawScene(
     state.lines.values.forEach { line ->
         val a = state.points[line.from] ?: return@forEach
         val b = state.points[line.to] ?: return@forEach
-        val grow = if (line.id in newIds) growth else 1f
+        val grow = if (line.id in newIds) g else 1f
         if (grow <= 0.01f) return@forEach
         val clipped = clipLine(a, b, line, vx0, vx1, vy0, vy1) ?: return@forEach
         val (ax, ay, bx, by) = clipped
@@ -148,7 +202,12 @@ private fun DrawScope.drawScene(
         val width = if (isFocus) 3.dp.toPx() else 2.dp.toPx()
         val color = if (isFocus) p.accent else p.accent.copy(alpha = 0.82f)
         if (isFocus) {
-            drawLine(p.accent.copy(alpha = 0.20f), start, end, width + 6.dp.toPx(), cap = StrokeCap.Round)
+            // 双层光晕随呼吸轻微扩散
+            drawLine(
+                p.accent.copy(alpha = 0.10f + 0.09f * pulse), start, end,
+                width + (8.dp.toPx() * (0.85f + 0.3f * pulse)), cap = StrokeCap.Round
+            )
+            drawLine(p.accent.copy(alpha = 0.26f), start, end, width + 5.dp.toPx(), cap = StrokeCap.Round)
         }
         val effect = if (line.style == "dashed") PathEffect.dashPathEffect(floatArrayOf(9.dp.toPx(), 6.dp.toPx())) else null
         drawLine(color, start, end, width, cap = StrokeCap.Round, pathEffect = effect)
@@ -160,18 +219,30 @@ private fun DrawScope.drawScene(
         val a = state.points[angle.from] ?: return@forEach
         val b = state.points[angle.to] ?: return@forEach
         val isFocus = angle.id in focus
-        drawAngleMark(sx(v.x), sy(v.y), sx(a.x), sy(a.y), sx(b.x), sy(b.y),
-            if (isFocus) p.accent else p.accent.copy(alpha = 0.55f), angle.label, p)
+        val grow = if (angle.id in newIds) g else 1f
+        if (grow <= 0.02f) return@forEach
+        drawAngleMark(
+            sx(v.x), sy(v.y), sx(a.x), sy(a.y), sx(b.x), sy(b.y),
+            (if (isFocus) p.accent else p.accent.copy(alpha = 0.55f)).copy(alpha = (if (isFocus) 0.95f else 0.55f) * grow),
+            angle.label, p, grow
+        )
     }
 
     // 点与标签
     state.points.values.filter { !it.aux }.forEach { pt ->
-        val grow = if (pt.id in newIds) growth else 1f
+        val grow = if (pt.id in newIds) g else 1f
         if (grow <= 0.02f) return@forEach
         val x = sx(pt.x)
         val y = sy(pt.y)
         val isFocus = pt.id in focus
-        if (isFocus) drawCircle(p.accent.copy(alpha = 0.22f * grow), radius = 11.dp.toPx(), center = Offset(x, y))
+        if (isFocus) {
+            // 0.4.28：焦点点位的呼吸光晕（半径随 pulse 扩张），讲解到哪一眼就能跟上
+            drawCircle(
+                p.accent.copy(alpha = 0.10f + 0.14f * pulse),
+                radius = (13f + 4f * pulse).dp.toPx(), center = Offset(x, y)
+            )
+            drawCircle(p.accent.copy(alpha = 0.22f * grow), radius = 10.dp.toPx(), center = Offset(x, y))
+        }
         drawCircle(p.text.copy(alpha = 0.92f * grow), radius = (if (isFocus) 5.2f else 4.2f).dp.toPx(), center = Offset(x, y))
         drawCircle(
             (if (isFocus) p.accent else p.codeFill).copy(alpha = grow),
@@ -180,9 +251,11 @@ private fun DrawScope.drawScene(
         val label = pt.label.ifBlank { pt.id }
         if (label.isNotBlank()) {
             val nearRight = x > w - 74.dp.toPx()
+            // 新点时标签随生长轻微上浮淡入
+            val slide = ((1f - grow) * 6.dp.toPx())
             drawTag(
                 label, x + if (nearRight) -7.dp.toPx() else 7.dp.toPx(),
-                (y - 8.dp.toPx()).coerceAtLeast(top + 11.dp.toPx()),
+                (y - 8.dp.toPx() + slide).coerceAtLeast(top + 11.dp.toPx()),
                 if (isFocus) p.accent else p.text, 11.5f,
                 if (nearRight) Paint.Align.RIGHT else Paint.Align.LEFT,
                 bold = true, background = if (isFocus) p.scrim.copy(alpha = 0.75f) else null,
@@ -230,9 +303,9 @@ private fun clipLine(
 
 private fun DrawScope.drawAngleMark(
     vx: Float, vy: Float, ax: Float, ay: Float, bx: Float, by: Float,
-    color: Color, label: String, p: GlassPalette
+    color: Color, label: String, p: GlassPalette, grow: Float = 1f
 ) {
-    val r = 20.dp.toPx()
+    val r = 20.dp.toPx() * (0.6f + 0.4f * grow)
     val a1 = kotlin.math.atan2((ay - vy).toDouble(), (ax - vx).toDouble())
     val a2 = kotlin.math.atan2((by - vy).toDouble(), (bx - vx).toDouble())
     var sweep = ((a2 - a1) * 180.0 / Math.PI).toFloat()
@@ -242,7 +315,7 @@ private fun DrawScope.drawAngleMark(
     drawArc(
         color = color,
         startAngle = (a1 * 180.0 / Math.PI).toFloat(),
-        sweepAngle = sweep,
+        sweepAngle = sweep * grow,
         useCenter = false,
         topLeft = Offset(vx - r, vy - r),
         size = Size(r * 2, r * 2),
@@ -252,7 +325,7 @@ private fun DrawScope.drawAngleMark(
         val mid = (a1 + Math.PI / 180.0 * sweep / 2).toFloat()
         val lx = vx + (r + 10.dp.toPx()) * kotlin.math.cos(mid)
         val ly = vy + (r + 10.dp.toPx()) * kotlin.math.sin(mid)
-        drawTag(label, lx, ly, p.accent, 10f, Paint.Align.CENTER, bold = true, background = p.scrim.copy(alpha = 0.7f))
+        drawTag(label, lx, ly, p.accent, 10f, Paint.Align.CENTER, bold = true, background = p.scrim.copy(alpha = 0.7f), alpha = grow)
     }
 }
 

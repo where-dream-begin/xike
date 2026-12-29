@@ -66,6 +66,12 @@ interface AiClient {
         if (selection == null) supportsInput(modality) else modality == InputModality.TEXT
 
     /**
+     * 0.4.26：读图失败时自动跑一次图片探针并回写能力（只在还没探针过的模型上启用）。
+     * 返回探针后该模型是否确认支持图片输入。
+     */
+    suspend fun probeImageCapability(selection: AiModelSelection): Boolean = false
+
+    /**
      * 流式完成：逐段回调 [AiStreamEvent.Reasoning] / [AiStreamEvent.Content]，结束回调 [AiStreamEvent.Done]。
      * 默认回退到一次性 [complete]，保证既有非流式实现（测试 fake 等）无需改动也能用。
      */
@@ -124,6 +130,57 @@ class AiClientImpl(
 
     override fun currentModelSelection(): AiModelSelection? =
         modelOverride?.let { AiModelSelection(providerOverride, it) }
+
+    /**
+     * 0.4.26：真跑一次图片探针，并把结果写回该提供商的能力表。
+     * 已经探针过的模型直接返回现有判断，避免每次都花 30 秒；
+     * 旧版单模型配置（providers 为空）不写回设置，只返回本次探针结果，避免破坏密钥读取。
+     */
+    override suspend fun probeImageCapability(selection: AiModelSelection): Boolean {
+        val s = settingsRepository.currentSnapshot()
+        if (!s.aiEnabled) return false
+        val providers = ProviderPool.effective(
+            providers = s.aiProviders,
+            legacyBaseUrl = s.aiBaseUrl,
+            legacyModels = ModelPool.candidates(s.aiModelName, s.aiModelPool)
+        )
+        val provider = providers.firstOrNull {
+            (selection.providerId == null || it.id == selection.providerId) && it.models.contains(selection.model)
+        } ?: providers.firstOrNull { it.models.contains(selection.model) } ?: return false
+        val existing = provider.modelCapabilities[selection.model]
+        if (existing != null && existing.source.startsWith("probe")) {
+            return existing.inputs.contains(InputModality.IMAGE)
+        }
+        val key = if (s.aiProviders.isEmpty()) {
+            settingsRepository.aiApiKey.first().orEmpty()
+        } else {
+            settingsRepository.providerApiKeys()[provider.id].orEmpty()
+        }
+        if (key.isBlank() || provider.baseUrl.isBlank()) return false
+        val probed = ModelImageProbe.probeImage(provider.baseUrl, key, selection.model)
+        if (probed.status == ImageProbeStatus.ERROR) return false
+        val checkedAt = System.currentTimeMillis()
+        val base = existing ?: ModelCapabilities.UNKNOWN
+        val next = when (probed.status) {
+            ImageProbeStatus.SUPPORTED ->
+                base.copy(inputs = base.inputs + InputModality.IMAGE, source = "probe", checkedAt = checkedAt)
+            ImageProbeStatus.UNSUPPORTED ->
+                base.copy(inputs = base.inputs - InputModality.IMAGE, source = "probe", checkedAt = checkedAt)
+            else ->
+                base.copy(inputs = base.inputs - InputModality.IMAGE, source = "probe:timeout", checkedAt = checkedAt)
+        }
+        if (s.aiProviders.isNotEmpty()) {
+            runCatching {
+                settingsRepository.setProviders(
+                    providers.map { p ->
+                        if (p.id != provider.id) p
+                        else p.copy(modelCapabilities = p.modelCapabilities + (selection.model to next))
+                    }
+                )
+            }
+        }
+        return next.inputs.contains(InputModality.IMAGE)
+    }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)

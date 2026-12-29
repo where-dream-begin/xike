@@ -86,7 +86,9 @@ fun LectureCropDialog(
     autoBox: CropBox,
     onConfirm: (CropBox) -> Unit,
     onUseFull: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** 0.4.26：切到四角透视矫正（斜拍试卷时比矩形裁剪更准）；null = 不提供入口 */
+    onPerspective: (() -> Unit)? = null
 ) {
     val p = rememberGlassPalette()
     var box by remember(bitmap, autoBox) { mutableStateOf(autoBox.clamped()) }
@@ -225,6 +227,10 @@ fun LectureCropDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     GlassPillButton(text = "自动识别", onClick = { box = autoBox.clamped() })
                     GlassPillButton(text = "整图", onClick = { box = CropBox.FULL })
+                    // 0.4.26：斜拍/书页弯折时改用四角透视矫正
+                    if (onPerspective != null) {
+                        GlassPillButton(text = "四角透视", onClick = onPerspective)
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {

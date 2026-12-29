@@ -30,12 +30,36 @@ data class LectureInput(
     val checkpoint: LectureCheckpoint? = null
 )
 
+/**
+ * 0.4.25：读题结果。识别出的题面在进入规范题之前先交给用户确认，
+ * [unsure] 是模型自己标注的「看不清」位置，[engine] 记录最终由哪个引擎读出，便于排查。
+ */
+sealed interface LectureReadOutcome {
+    data class Success(
+        val raw: String,
+        val ocrText: String,
+        val note: String,
+        val engine: String,
+        val unsure: List<String> = emptyList()
+    ) : LectureReadOutcome
+
+    data class Failure(val message: String) : LectureReadOutcome
+}
+
 @Serializable
 data class LectureSource(
     val title: String = "",
     val url: String = "",
     val snippet: String = "",
     val provider: String = ""
+)
+
+@Serializable
+data class LectureApproach(
+    val name: String = "",
+    val idea: String = "",
+    val keySteps: List<String> = emptyList(),
+    val caution: String = ""
 )
 
 @Serializable
@@ -46,7 +70,9 @@ data class LectureProblem(
     val knowledgePoints: List<String> = emptyList(),
     val answer: String = "",
     val keyMethod: String = "",
-    val difficulty: String = ""
+    val difficulty: String = "",
+    /** 0.4.36：解法择优——首项为主推解法，其余为备选思路 */
+    val approaches: List<LectureApproach> = emptyList()
 )
 
 @Serializable
@@ -118,7 +144,11 @@ data class LectureLesson(
     val createdAt: Long = 0L,
     val demo: Boolean = false,
     /** 0.4.0：整节课共用的基础图，各步 cues 在它上面增量作图 */
-    val scene: LectureScene = LectureScene()
+    val scene: LectureScene = LectureScene(),
+    /** 0.4.33：随堂小测（讲到中途抽 1 题检验参与感） */
+    val quickChecks: List<LectureQuickCheck> = emptyList(),
+    /** 0.4.33：讲完后的同类变式题 */
+    val variant: LectureVariant? = null
 ) {
     /** 播放器预计总秒数（每步钳制到 4–90s） */
     val totalSeconds: Int get() = steps.sumOf { it.estimatedSeconds.coerceIn(4, 90) }
@@ -166,7 +196,19 @@ sealed interface LectureEvent {
         val done: Boolean = false,
         val failed: Boolean = false
     ) : LectureEvent
-    data class Read(val originalText: String, val ocrText: String) : LectureEvent
+    /** 0.4.25：附带最终读题引擎与模型自标的不确定位置，供确认页提示「这里请核对」。 */
+    data class Read(
+        val originalText: String,
+        val ocrText: String,
+        val engine: String = "",
+        val unsure: List<String> = emptyList()
+    ) : LectureEvent
+    /** 0.4.34：独立复算校验结果 */
+    data class Verified(
+        val status: LectureVerifyStatus,
+        val note: String = "",
+        val secondAnswer: String = ""
+    ) : LectureEvent
     data class Normalized(val problem: LectureProblem) : LectureEvent
     data class Retrieved(val sources: List<LectureSource>, val note: String) : LectureEvent
     data class Prepared(val outline: List<LectureOutlineItem>, val title: String = "") : LectureEvent

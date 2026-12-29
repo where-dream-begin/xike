@@ -100,6 +100,15 @@ interface SettingsRepository {
 
     /** 0.4.23：记录最近一次检查时间与已提示过的版本 */
     suspend fun markUpdateChecked(atMillis: Long, notifiedVersion: String = "") {}
+
+    /** 0.4.26：讲题读题专用模型（默认空实现兼容测试替身） */
+    suspend fun setLectureReadModel(model: String) {}
+
+    /** 0.4.27：AI 讲题朗读倍速 */
+    suspend fun setLectureSpeed(speed: Float) {}
+
+    /** 0.4.28：用户确认已开启厂商自启动 */
+    suspend fun setAutostartConfirmed(confirmed: Boolean) {}
 }
 
 class DataStoreSettingsRepository(
@@ -149,7 +158,10 @@ class DataStoreSettingsRepository(
             updateAutoCheck = p[SettingsKeys.UPDATE_AUTO_CHECK] ?: true,
             updateMirrorFirst = p[SettingsKeys.UPDATE_MIRROR_FIRST] ?: true,
             updateLastCheckAt = p[SettingsKeys.UPDATE_LAST_CHECK_AT] ?: 0L,
-            updateLastNotifiedVersion = p[SettingsKeys.UPDATE_LAST_NOTIFIED_VERSION] ?: ""
+            updateLastNotifiedVersion = p[SettingsKeys.UPDATE_LAST_NOTIFIED_VERSION] ?: "",
+            lectureReadModel = p[SettingsKeys.LECTURE_READ_MODEL] ?: "",
+            lectureSpeed = (p[SettingsKeys.LECTURE_SPEED] ?: 1f).coerceIn(0.5f, 3f),
+            autostartConfirmed = p[SettingsKeys.AUTOSTART_CONFIRMED] ?: false
         )
     }
 
@@ -376,5 +388,17 @@ class DataStoreSettingsRepository(
             p[SettingsKeys.UPDATE_LAST_CHECK_AT] = atMillis
             if (notifiedVersion.isNotBlank()) p[SettingsKeys.UPDATE_LAST_NOTIFIED_VERSION] = notifiedVersion
         }
+    }
+
+    override suspend fun setLectureReadModel(model: String) {
+        dataStore.edit { it[SettingsKeys.LECTURE_READ_MODEL] = model.trim().take(80) }
+    }
+
+    override suspend fun setLectureSpeed(speed: Float) {
+        dataStore.edit { it[SettingsKeys.LECTURE_SPEED] = speed.coerceIn(0.5f, 3f) }
+    }
+
+    override suspend fun setAutostartConfirmed(confirmed: Boolean) {
+        dataStore.edit { it[SettingsKeys.AUTOSTART_CONFIRMED] = confirmed }
     }
 }

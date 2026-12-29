@@ -103,7 +103,6 @@ import com.tomato.clock.domain.todo.TodoDisplayEntry
 import com.tomato.clock.domain.todo.TodoUiItem
 import com.tomato.clock.domain.todo.TodoViewModel
 import com.tomato.clock.domain.todo.TodayTodoScope
-import com.tomato.clock.service.health.KeepAliveChecker
 import com.tomato.clock.ui.components.GlassBadge
 import com.tomato.clock.ui.components.GlassNotice
 import com.tomato.clock.ui.components.GlassPillButton
@@ -129,6 +128,8 @@ import java.util.Locale
 fun TodoListScreen(
     modifier: Modifier = Modifier,
     onOpenHealth: (() -> Unit)? = null,
+    /** 0.4.27：首次启动自动打开用户指引（可跳权限中心），避免一上来就直接弹健康自检 */
+    onOpenGuide: (() -> Unit)? = null,
     onReview: ((Long) -> Unit)? = null,
     onOpenReview: (() -> Unit)? = null,
     onOpenTodoChat: ((Long) -> Unit)? = null,
@@ -296,8 +297,11 @@ fun TodoListScreen(
     val healthCtx = LocalContext.current
     LaunchedEffect(Unit) {
         val done = healthCtx.appContainer.settingsRepository.currentSnapshot().onboardingDone
-        val allPassed = KeepAliveChecker(healthCtx).check().all { it.satisfied }
-        if (!done && !allPassed) onOpenHealth?.invoke()
+        if (!done) {
+            // 0.4.27：首次启动先给用户指引（里面可跳权限中心），而不是直接弹健康自检
+            // 0.4.28：保活自检不通过也不再强制跳转，避免用户被拦在待办页面之外
+            onOpenGuide?.invoke() ?: onOpenHealth?.invoke()
+        }
     }
 
     fun submitQuickAdd() {

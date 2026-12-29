@@ -43,6 +43,12 @@ class LecturePipeline(
     private val ocrClient: OcrClient?,
     /** 实时进度播报节拍：每 1.1 秒轮换一句「正在做什么」，让运行页一直有东西在动 */
     private val progressIntervalMs: Long = 1_100L,
+    /** 0.4.26：设置里单独指定的「读题模型」；返回 null 时回退到会话继承模型 */
+    private val readModel: suspend () -> com.tomato.clock.ai.AiModelSelection? = { null },
+    /** 0.4.35：学生个人错题本/复习卡片检索（本地，可为空） */
+    private val personalKnowledge: PersonalKnowledgeBase? = null,
+    /** 0.4.34：独立复算校验器；为空时跳过校验（保持旧单测/轻量场景行为） */
+    private val answerChecker: LectureAnswerChecker? = null,
     private val now: () -> Long = { System.currentTimeMillis() }
 ) {
 
@@ -83,7 +89,9 @@ class LecturePipeline(
         var stage = LectureStage.READ
         val cp = input.checkpoint ?: LectureCheckpoint()
         // 每次 run 使用独立的局部快照，不同讲题页并发时也不会互相串模型。
-        val inherited = input.inheritedModel ?: runCatching { aiClient.currentModelSelection() }.getOrNull()
+        val inherited = runCatching { readModel() }.getOrNull()
+            ?: input.inheritedModel
+            ?: runCatching { aiClient.currentModelSelection() }.getOrNull()
         val startedAt = now()
         val modelLabel = inherited?.model?.takeIf { it.isNotBlank() } ?: "自动选择模型"
         // 0.4.17：真实活动事件（带相对耗时），运行页按时间线逐条展示真实流程
@@ -288,7 +296,8 @@ class LecturePipeline(
                     knowledgePoints = normalizedObj.strList("knowledgePoints"),
                     answer = normalizedObj.str("answer"),
                     keyMethod = normalizedObj.str("keyMethod"),
-                    difficulty = normalizeDifficulty(normalizedObj.str("difficulty"))
+                    difficulty = normalizeDifficulty(normalizedObj.str("difficulty")),
+                    approaches = parseApproaches(normalizedObj.array("approaches"))
                 )
                 val note = "已规范题目「" + built.title + "」"
                 cp.problem = built
@@ -304,6 +313,49 @@ class LecturePipeline(
                 onEvent(LectureEvent.Normalized(built))
                 onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, note))
                 built
+            }
+
+            // ---------- B2. 0.4.34：独立复算校验（失败/超时不阻塞备课） ----------
+            val verify: LectureVerifyResult = if (cp.verifyDone) {
+                val cached = LectureVerifyResult(cp.verifyStatus, cp.verifyNote, cp.verifySecond)
+                activity(LectureStage.NORMALIZE, "复用断点：独立复算已完成", cached.note, done = true)
+                onEvent(LectureEvent.Verified(cached.status, cached.note, cached.secondAnswer))
+                cached
+            } else if (problem.answer.isBlank() || answerChecker == null) {
+                val skipped = LectureVerifyResult(
+                    LectureVerifyStatus.UNKNOWN,
+                    if (problem.answer.isBlank()) "未给出参考答案，跳过独立复算" else "未启用独立复算校验",
+                    ""
+                )
+                cp.verifyDone = true; cp.verifyStatus = skipped.status; cp.verifyNote = skipped.note; cp.verifySecond = ""
+                skipped
+            } else {
+                activity(LectureStage.NORMALIZE, "独立复算校验：不看参考答案再解一遍", "模型：$modelLabel")
+                val second = try {
+                    withProgress(
+                        stage,
+                        "正在独立复算校验答案",
+                        "不看参考答案，独立求解一遍",
+                        onEvent
+                    ) { answerChecker.solveAgain(problem, inherited) ?: "" }
+                } catch (t: Throwable) {
+                    ""
+                }
+                val result = LectureVerifier.verify(problem.answer, second)
+                cp.verifyDone = true
+                cp.verifyStatus = result.status
+                cp.verifyNote = result.note
+                cp.verifySecond = result.secondAnswer
+                when (result.status) {
+                    LectureVerifyStatus.MATCH ->
+                        activity(LectureStage.NORMALIZE, "独立复算校验通过", result.note, done = true)
+                    LectureVerifyStatus.MISMATCH ->
+                        activity(LectureStage.NORMALIZE, "独立复算与参考答案不一致", result.note.take(160), done = true)
+                    LectureVerifyStatus.UNKNOWN ->
+                        activity(LectureStage.NORMALIZE, "独立复算未得出结论，继续备课", result.note, done = true)
+                }
+                onEvent(LectureEvent.Verified(result.status, result.note, result.secondAnswer))
+                result
             }
 
             // ---------- C. RETRIEVE：联网检索（可选增强，失败不阻塞） ----------
@@ -371,6 +423,22 @@ class LecturePipeline(
             stage = LectureStage.PREPARE
             onEvent(LectureEvent.Stage(stage, LectureStageStatus.RUNNING))
 
+            // 0.4.35：个人错题本/复习卡片检索（本地、失败不阻塞）
+            val personalNotes: String = if (personalKnowledge == null) "" else {
+                try {
+                    val hits = personalKnowledge.retrieve(problem)
+                    if (hits.isNotEmpty()) {
+                        activity(LectureStage.PREPARE, "个人知识库命中 ${hits.size} 条相关错题/笔记", "来自错题本与复习卡片", done = true)
+                    } else {
+                        activity(LectureStage.PREPARE, "个人知识库未命中相关记录", "按当前题目继续备课", done = true)
+                    }
+                    PersonalRagRules.format(hits)
+                } catch (t: Throwable) {
+                    activity(LectureStage.PREPARE, "个人知识库检索失败，已跳过", t.message?.take(80).orEmpty(), done = true)
+                    ""
+                }
+            }
+
             fun emitDraft(draft: LectureLesson, complete: Boolean) {
                 onEvent(LectureEvent.Prepared(draft.outline, draft.title))
                 val planned = maxOf(draft.outline.size, draft.steps.size)
@@ -422,7 +490,7 @@ class LecturePipeline(
                     } else ""
                     val firstRequest = ChatRequest(
                         messages = listOf(
-                            ChatMessage(ChatRole.USER, ChatContent.Text(preparePrompt(problem, sources, input.conversationContext) + ask))
+                            ChatMessage(ChatRole.USER, ChatContent.Text(preparePrompt(problem, sources, input.conversationContext, personalNotes) + ask))
                         ),
                         jsonMode = true,
                         temperature = 0.35,
@@ -484,7 +552,9 @@ class LecturePipeline(
                     retrievalNote = retrievalNote,
                     createdAt = now(),
                     demo = false,
-                    scene = LectureSceneJson.parseScene(plan["scene"] as? JsonObject)
+                    scene = LectureSceneJson.parseScene(plan["scene"] as? JsonObject),
+                    quickChecks = parseQuickChecks(plan.array("quickChecks")),
+                    variant = parseVariant(plan["variant"] as? JsonObject)
                 )
                 cp.outline = outline
                 cp.remainingTitles = outline.drop(partial.steps.size).map { it.title }
@@ -618,27 +688,291 @@ class LecturePipeline(
         hint: String,
         model: com.tomato.clock.ai.AiModelSelection?,
         subjectHint: String = ""
-    ): OcrResult {
+    ): OcrResult = when (val attempt = readWithVisionModel(imageBase64Jpeg, hint, model, subjectHint)) {
+        is ReadAttempt.Ok -> OcrResult.Success(attempt.text)
+        is ReadAttempt.Failed -> OcrResult.Failure(attempt.message)
+    }
+
+    /** 0.4.25：一次读图尝试的结果（保留模型自标的「看不清」位置）。 */
+    private sealed interface ReadAttempt {
+        data class Ok(val text: String, val unsure: List<String> = emptyList()) : ReadAttempt
+        data class Failed(val message: String) : ReadAttempt
+    }
+
+    /**
+     * 0.4.25：让读图模型输出固定 JSON（题干 / 公式 / 选项 / 图形 / 不确定处），减少自由发挥式的文本清洗；
+     * 输出被 max_tokens 截断（finish_reason=length）时自动加大上限重试一次，
+     * 仍截断则明确失败——绝不把半截题面当完整题目送去规范化和求解。
+     */
+    private suspend fun readWithVisionModel(
+        imageBase64Jpeg: String,
+        hint: String,
+        model: com.tomato.clock.ai.AiModelSelection?,
+        subjectHint: String = ""
+    ): ReadAttempt = when (val first = callReadModel(imageBase64Jpeg, hint, model, subjectHint, jsonMode = true, maxTokens = 2400)) {
+        is AiResult.Failure -> ReadAttempt.Failed(first.describe())
+        is AiResult.Success -> {
+            val parsed = parseReadJson(first.data.content)
+            when {
+                parsed != null -> ReadAttempt.Ok(parsed.text, parsed.unsure)
+                first.data.finishReason.equals("length", ignoreCase = true) -> {
+                    when (val retry = callReadModel(imageBase64Jpeg, hint, model, subjectHint, jsonMode = false, maxTokens = 3600)) {
+                        is AiResult.Failure -> ReadAttempt.Failed(retry.describe())
+                        is AiResult.Success -> {
+                            if (retry.data.finishReason.equals("length", ignoreCase = true)) {
+                                ReadAttempt.Failed("识别输出被截断：题面较长，请调大该模型的输出上限，或改用 OCR 模型重试")
+                            } else {
+                                val t = cleanRecognizedText(retry.data.content)
+                                if (t.isEmpty()) ReadAttempt.Failed("多模态模型未识别出文字") else ReadAttempt.Ok(t)
+                            }
+                        }
+                    }
+                }
+                else -> {
+                    // JSON 解析失败但输出完整：退回纯文本清洗，保证老模型也能用
+                    val plain = cleanRecognizedText(first.data.content)
+                    if (plain.isEmpty()) ReadAttempt.Failed("多模态模型未识别出文字") else ReadAttempt.Ok(plain)
+                }
+            }
+        }
+    }
+
+    private suspend fun callReadModel(
+        imageBase64Jpeg: String,
+        hint: String,
+        model: com.tomato.clock.ai.AiModelSelection?,
+        subjectHint: String,
+        jsonMode: Boolean,
+        maxTokens: Int
+    ): AiResult<com.tomato.clock.ai.ChatResponse> {
         val prompt = buildString {
-            append("你是严谨的学科题目 OCR 助手。请完整、准确地识别图片中的题目文字，保留公式（可用纯文本）与选项、题号、单位；不要解答、不要编造。只输出识别到的题目文本。")
+            if (jsonMode) {
+                append(READ_JSON_PROMPT)
+            } else {
+                append("你是严谨的学科题目 OCR 助手。请完整、准确地识别图片中的题目文字，保留公式（可用纯文本）与选项、题号、单位；不要解答、不要编造。只输出识别到的题目文本。")
+            }
             if (subjectHint.isNotBlank()) append("\n学科：").append(subjectHint.take(40))
             if (hint.isNotBlank()) append("\n用户手输补充：").append(hint.take(1000))
         }
-        val r = aiClient.complete(
+        return aiClient.complete(
             ChatRequest(
                 messages = listOf(ChatMessage(ChatRole.USER, ChatContent.WithImage(prompt, imageBase64Jpeg))),
                 temperature = 0.0,
-                maxTokens = 1600,
+                maxTokens = maxTokens,
                 profile = AiTaskProfile.FAST,
                 modelSelection = model
             )
         )
-        return when (r) {
-            is AiResult.Success -> {
-                val text = cleanRecognizedText(r.data.content)
-                if (text.isEmpty()) OcrResult.Failure("多模态模型未识别出文字") else OcrResult.Success(text)
+    }
+
+    private data class ParsedRead(val text: String, val unsure: List<String>)
+
+    /** 解析读题 JSON；容忍模型包代码围栏、前后带解释文字的情况。 */
+    private fun parseReadJson(raw: String): ParsedRead? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        val obj = runCatching {
+            readJson.parseToJsonElement(raw.substring(start, end + 1)) as? JsonObject
+        }.getOrNull() ?: return null
+        fun str(key: String): String = (obj[key] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val text = str("text")
+        if (text.isBlank()) return null
+        val extra = buildList {
+            val latex = str("latex")
+            if (latex.isNotBlank()) add("公式：$latex")
+            val options = str("options")
+            if (options.isNotBlank()) add(options)
+            val figure = str("figure")
+            if (figure.isNotBlank()) add("图示：$figure")
+        }
+        val unsure = (obj["unsure"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+        return ParsedRead((listOf(text) + extra).joinToString("\n"), unsure)
+    }
+
+    /**
+     * 0.4.25：只做读题（文本 / 图片 → 题面），供讲题页在规范题之前弹出「确认题干」。
+     * 引擎顺序与 [run] 的 READ 阶段一致：继承多模态模型 → 自动挑选多模态模型 → OCR 回退。
+     */
+    suspend fun readQuestionOnly(
+        input: LectureInput,
+        onEvent: (LectureEvent) -> Unit = {}
+    ): LectureReadOutcome {
+        val startedAt = now()
+        val inherited = runCatching { readModel() }.getOrNull()
+            ?: input.inheritedModel
+            ?: runCatching { aiClient.currentModelSelection() }.getOrNull()
+        fun activity(text: String, detail: String = "", done: Boolean = false, failed: Boolean = false) {
+            onEvent(LectureEvent.Activity(LectureStage.READ, text, detail, now() - startedAt, done, failed))
+        }
+        onEvent(LectureEvent.Stage(LectureStage.READ, LectureStageStatus.RUNNING))
+        val text = input.text.trim()
+        val image = input.imageBase64Jpeg?.trim()?.takeIf { it.isNotEmpty() }
+        if (image == null) {
+            if (text.isEmpty()) {
+                onEvent(LectureEvent.Stage(LectureStage.READ, LectureStageStatus.FAILED, "请先输入题目或选择题目图片"))
+                return LectureReadOutcome.Failure("请先输入题目或选择题目图片")
             }
-            is AiResult.Failure -> OcrResult.Failure(r.describe())
+            activity("读取输入题目文字", "${text.length} 字", done = true)
+            onEvent(LectureEvent.Stage(LectureStage.READ, LectureStageStatus.DONE, "已读取输入的题目文字"))
+            return LectureReadOutcome.Success(text, "", "已读取输入的题目文字", "手输文字")
+        }
+        val outcome = readImageQuestion(image, text, input.subjectHint, inherited, ::activity, onEvent)
+        when (outcome) {
+            is LectureReadOutcome.Success ->
+                onEvent(LectureEvent.Stage(LectureStage.READ, LectureStageStatus.DONE, outcome.note))
+            is LectureReadOutcome.Failure ->
+                onEvent(LectureEvent.Stage(LectureStage.READ, LectureStageStatus.FAILED, outcome.message))
+        }
+        return outcome
+    }
+
+    private suspend fun readImageQuestion(
+        image: String,
+        text: String,
+        subjectHint: String,
+        inherited: com.tomato.clock.ai.AiModelSelection?,
+        activity: (String, String, Boolean, Boolean) -> Unit,
+        onEvent: (LectureEvent) -> Unit
+    ): LectureReadOutcome {
+        val ocr = ocrClient
+        val ocrConfigured = if (ocr == null) false else runCatching { ocr.isConfigured() }.getOrDefault(false)
+        val inheritedVision = inherited != null && runCatching {
+            aiClient.supportsInput(InputModality.IMAGE, inherited)
+        }.getOrDefault(false)
+        val anyVision = runCatching { aiClient.supportsInput(InputModality.IMAGE) }.getOrDefault(false)
+        if (!inheritedVision && !anyVision && !ocrConfigured) {
+            return if (text.isEmpty()) {
+                LectureReadOutcome.Failure(
+                    "当前配置的模型不支持图片输入，也未配置 OCR 模型。请在设置里给一个可读图的模型点「图片探针」，或配置 OCR 模型，或直接输入题目文字。"
+                )
+            } else {
+                activity("未检测到可读图模型且 OCR 未配置", "已改用输入的题目文字", true, false)
+                LectureReadOutcome.Success(
+                    text, "", "当前模型不支持图片输入，且 OCR 未配置；已用输入的题目文字", "手输文字"
+                )
+            }
+        }
+        val imageKb = (image.length * 3L / 4L / 1024L).coerceAtLeast(1)
+        activity("收到题目图片（约 ${imageKb} KB），开始读题", if (text.isNotEmpty()) "附带手输补充 ${text.length} 字" else "", false, false)
+        var success: LectureReadOutcome.Success? = null
+        var lastError = ""
+        var probed = false
+        val attempts = LinkedHashSet<com.tomato.clock.ai.AiModelSelection?>()
+        if (inheritedVision) attempts += inherited
+        if (anyVision) attempts += null
+        for (selection in attempts) {
+            if (success != null) break
+            val label = if (selection != null) "当前多模态模型" else "多模态模型（自动选择）"
+            val modelName = selection?.model ?: "自动选择"
+            activity("调用${label}读题", "模型：$modelName", false, false)
+            val attempt = try {
+                withProgress(LectureStage.READ, "正在用${label}识别题图", "模型：$modelName", onEvent) {
+                    readWithVisionModel(image, text, selection, subjectHint)
+                }
+            } catch (t: Throwable) {
+                ReadAttempt.Failed(t.message?.takeIf { it.isNotBlank() } ?: "多模态模型识别异常")
+            }
+            when (attempt) {
+                is ReadAttempt.Ok -> {
+                    val recognized = attempt.text.trim()
+                    if (recognized.isNotEmpty()) {
+                        activity("读题完成：识别 ${recognized.length} 字", "引擎：$label", true, false)
+                        success = LectureReadOutcome.Success(
+                            raw = listOf(recognized, text).filter { it.isNotEmpty() }.joinToString("\n\n"),
+                            ocrText = recognized,
+                            note = if (text.isNotEmpty()) "已用${label}识别图片，并合并手输补充" else "已用${label}识别图片",
+                            engine = label,
+                            unsure = attempt.unsure
+                        )
+                    } else {
+                        lastError = listOfNotEmpty(lastError, "多模态模型未识别出文字")
+                        activity("该模型未识别出文字", "引擎：$label", false, true)
+                    }
+                }
+                is ReadAttempt.Failed -> {
+                    lastError = listOfNotEmpty(lastError, attempt.message)
+                    activity("该模型读图失败", attempt.message.take(160), false, true)
+                    // 0.4.26：失败像是“不支持图片/无效图片”时，自动跑一次图片探针再重试，
+                    // 避免模型目录没写 IMAGE、用户又没点过探针，导致一路退到 OCR 甚至失败。
+                    if (!probed && selection != null && looksLikeVisionRejection(attempt.message)) {
+                        probed = true
+                        activity("自动检测该模型的图片能力", "对 ${selection.model} 跑一次图片探针（最多 30 秒）", false, false)
+                        val supported = runCatching {
+                            withProgress(LectureStage.READ, "正在检测图片输入能力", "模型：${selection.model}", onEvent) {
+                                aiClient.probeImageCapability(selection)
+                            }
+                        }.getOrDefault(false)
+                        if (supported) {
+                            activity("探针确认支持图片，重试读图", "模型：${selection.model}", false, false)
+                            val retry = runCatching {
+                                withProgress(LectureStage.READ, "正在重试识别题图", "模型：${selection.model}", onEvent) {
+                                    readWithVisionModel(image, text, selection, subjectHint)
+                                }
+                            }.getOrNull()
+                            if (retry is ReadAttempt.Ok && retry.text.isNotBlank()) {
+                                activity("读题完成：识别 ${retry.text.length} 字", "引擎：当前多模态模型（探针补救）", true, false)
+                                success = LectureReadOutcome.Success(
+                                    raw = listOf(retry.text.trim(), text).filter { it.isNotEmpty() }.joinToString("\n\n"),
+                                    ocrText = retry.text.trim(),
+                                    note = if (text.isNotEmpty()) "已用当前多模态模型识别图片，并合并手输补充" else "已用当前多模态模型识别图片",
+                                    engine = "当前多模态模型（探针补救）",
+                                    unsure = retry.unsure
+                                )
+                            }
+                        } else {
+                            activity("探针未确认图片能力", "继续回退 OCR", false, true)
+                        }
+                    }
+                }
+            }
+        }
+        if (success == null && ocrConfigured && ocr != null) {
+            activity("回退 OCR 模型识别题图", "主模型读图不可用，改用已配置 OCR 模型", false, false)
+            val hint = listOf(text, subjectHint.trim().takeIf { it.isNotEmpty() }?.let { "学科：$it" }.orEmpty())
+                .filter { it.isNotEmpty() }.joinToString("；")
+            val ocrOutcome = try {
+                withProgress(LectureStage.READ, "正在用 OCR 模型识别题图", "OCR 回退", onEvent) {
+                    ocr.recognize(image, hint = hint)
+                }
+            } catch (t: Throwable) {
+                OcrResult.Failure(t.message?.takeIf { it.isNotBlank() } ?: "OCR 调用异常")
+            }
+            when (ocrOutcome) {
+                is OcrResult.Success -> {
+                    val cleaned = cleanRecognizedText(ocrOutcome.text)
+                    if (cleaned.isNotEmpty()) {
+                        activity("OCR 识别完成：${cleaned.length} 字", "引擎：OCR 模型", true, false)
+                        success = LectureReadOutcome.Success(
+                            raw = listOf(cleaned, text).filter { it.isNotEmpty() }.joinToString("\n\n"),
+                            ocrText = cleaned,
+                            note = if (text.isNotEmpty()) "已用 OCR 模型识别图片，并合并手输补充" else "已用 OCR 模型识别图片",
+                            engine = "OCR 模型"
+                        )
+                    } else {
+                        lastError = listOfNotEmpty(lastError, "OCR 未识别出文字")
+                        activity("OCR 未识别出文字", "引擎：OCR 模型", false, true)
+                    }
+                }
+                is OcrResult.Failure -> {
+                    lastError = listOfNotEmpty(lastError, ocrOutcome.message)
+                    activity("OCR 识别失败", ocrOutcome.message.take(160), false, true)
+                }
+            }
+        }
+        success?.let { return it }
+        activity("图片读题失败", lastError.take(160), false, true)
+        return if (text.isNotEmpty()) {
+            LectureReadOutcome.Success(
+                text, "",
+                "图片识别失败，已用输入的题目文字" + if (lastError.isNotBlank()) "（" + lastError.trim() + "）" else "",
+                "手输文字"
+            )
+        } else {
+            LectureReadOutcome.Failure(lastError.trim().ifBlank { "图片识别失败，请重试或直接输入题目文字" })
         }
     }
 
@@ -665,6 +999,13 @@ class LecturePipeline(
 
     private fun listOfNotEmpty(a: String, b: String): String =
         listOf(a.trim(), b.trim()).filter { it.isNotEmpty() }.distinct().joinToString("；")
+
+    /** 0.4.26：判断失败信息是否属于“模型不接受图片/图片无效”，值得自动探针复核。 */
+    private fun looksLikeVisionRejection(message: String): Boolean {
+        val m = message.lowercase()
+        if (m.contains("400") || m.contains("415") || m.contains("422")) return true
+        return listOf("不支持图片", "图片输入", "无效图片", "image", "vision", "multimodal", "modality").any { m.contains(it) }
+    }
 
     private suspend fun requestJson(
         request: ChatRequest,
@@ -747,15 +1088,30 @@ class LecturePipeline(
             appendLine("4. 若原题本身缺少关键条件、无法唯一确定答案，不要编造条件；保留原条件，并在 answer 中说明「条件不足，无法确定」。")
             appendLine("5. 自己完整解一遍题，给出最终答案 answer（简短、可直接核对）和关键方法 keyMethod（一句话）；提炼 2–4 个知识点。")
             appendLine("6. 拟一个简洁标题（不超过 18 个字），判断难度（基础 / 中等 / 较难）与学科。")
+            appendLine("7. 给出 2 种解法思路 approaches（若确实只有一种自然解法可只给 1 种）：name 解法名（如「配方法」「求导法」）、idea 一句话核心思路、keySteps 3–5 个关键步骤、caution 一句话易错点。把最适合学生、最稳妥的解法放在第一位作为主推解法；不同解法必须都能得到同一个正确答案。")
             appendLine()
             appendLine("【输出格式】只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要任何解释文字：")
-            appendLine("""{"title":"简洁标题","subject":"高中数学","normalizedText":"完整规范的题干（纯文本，不含答案）","knowledgePoints":["知识点1","知识点2"],"answer":"最终答案","keyMethod":"关键方法","difficulty":"中等"}""")
+            appendLine("""{"title":"简洁标题","subject":"高中数学","normalizedText":"完整规范的题干（纯文本，不含答案）","knowledgePoints":["知识点1","知识点2"],"answer":"最终答案","keyMethod":"关键方法","difficulty":"中等","approaches":[{"name":"配方法","idea":"化成顶点式看最值","keySteps":["配方","找顶点","比较端点"],"caution":"别漏端点"}]}""")
         }
     }
 
-    private fun preparePrompt(problem: LectureProblem, sources: List<LectureSource>, conversationContext: String = ""): String {
+    private fun preparePrompt(
+        problem: LectureProblem,
+        sources: List<LectureSource>,
+        conversationContext: String = "",
+        personalNotes: String = ""
+    ): String {
         val kp = problem.knowledgePoints.joinToString("、").ifBlank { "（未提供）" }
         val sourceBlock = buildSourceBlock(sources)
+        val primary = problem.approaches.firstOrNull()
+        val approachLine = if (primary != null && (primary.name.isNotBlank() || primary.idea.isNotBlank())) {
+            val steps = primary.keySteps.joinToString(" → ").ifBlank { "（未分步）" }
+            "【主推解法（0.4.36：备课主线请按此展开）】" +
+                primary.name.ifBlank { "主解法" } + "：" + primary.idea +
+                "；关键步骤：" + steps +
+                "；易错点：" + primary.caution.ifBlank { "（无）" } +
+                "。若有其他备选解法，不要在主线里混着讲，可在最后一步一句话提及。"
+        } else ""
         return buildString {
             appendLine("你是一位善于启发的理科名师，正在为学生录制一节「AI 讲题」动画微课。请像欧拉讲题、豆包爱学一样，把学生真正讲懂，而不是把答案一甩了之。")
             appendLine()
@@ -776,6 +1132,15 @@ class LecturePipeline(
             appendLine("【联网检索资料（供备课参考）】")
             appendLine(sourceBlock)
             appendLine()
+            if (personalNotes.isNotBlank()) {
+                appendLine("【学生个人错题本 / 复习卡片（本地检索，可能相关；酌情引用以建立联系，如「你之前在这类题上卡过…」，不要编造未列出的记录）】")
+                appendLine(personalNotes)
+                appendLine()
+            }
+            if (approachLine.isNotBlank()) {
+                appendLine(approachLine)
+                appendLine()
+            }
             appendLine("【教学要求（务必逐条落实）】")
             appendLine("1. 先读题、标条件：带着学生圈出已知、所求与隐含条件（如定义域、闭区间），说明这些条件为什么重要。")
             appendLine("2. 启发式拆解：先问「这道题在考什么」「看到什么特征就想到什么」，用设问、类比、反例引发思考，让每一步都讲清「为什么」。")
@@ -815,9 +1180,11 @@ class LecturePipeline(
             appendLine("17. keyPoint：一句话点出本步核心，不超过 24 字。")
             appendLine("18. outline：与 steps 一一对应，每项为 {\"title\":\"与对应步骤相同的标题\",\"seconds\":该步的 estimatedSeconds}。")
             appendLine("19. 所有数学内容必须正确：计算要复算，结论要与参考答案一致；若发现参考答案有误，按正确推导讲解。")
+            appendLine("20. quickChecks：随堂小测，给 1–2 道低难度单选题（检测是否跟上，不考偏题怪题），每题 4 个选项、answerIndex 从 0 开始、explanation 一句话说明。题目要基于本课关键步骤。没有把握可给空数组。")
+            appendLine("21. variant：讲完后的同类变式题，只改数字或换一个问法，难度与原题相当；给 question（完整题目）、answer（最终答案）、hint（一句话思路提示，不直接给答案）、explanation（简要解析）。")
             appendLine()
             appendLine("【输出格式】只输出一个合法 JSON 对象，不要 Markdown 代码围栏，不要解释文字，不要调用任何工具：")
-            appendLine("""{"title":"微课标题","scene":{"dim":2,"points":[],"lines":[]},"outline":[{"title":"步骤标题","seconds":20}],"steps":[{"title":"...","narration":"...","board":"...","formula":"...","estimatedSeconds":20,"keyPoint":"...","cues":[{"say":"...","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}]}""")
+            appendLine("""{"title":"微课标题","scene":{"dim":2,"points":[],"lines":[]},"outline":[{"title":"步骤标题","seconds":20}],"steps":[{"title":"...","narration":"...","board":"...","formula":"...","estimatedSeconds":20,"keyPoint":"...","cues":[{"say":"...","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}],"quickChecks":[{"question":"...","options":["A","B","C","D"],"answerIndex":0,"explanation":"..."}],"variant":{"question":"...","answer":"...","hint":"...","explanation":"..."}}""")
         }
     }
 
@@ -931,6 +1298,145 @@ class LecturePipeline(
         val chars = narration.replace(Regex("\\s+"), "").length
         return (chars / 5).coerceIn(12, 90)
     }
+
+    /** 0.4.33：解析随堂小测（缺字段/选项不足则丢弃，不影响整课）。 */
+    private fun parseQuickChecks(raw: List<JsonObject>): List<LectureQuickCheck> {
+        val out = ArrayList<LectureQuickCheck>()
+        for (item in raw.take(3)) {
+            val question = runCatching { item.str("question") }.getOrNull().orEmpty().trim()
+            val options = runCatching { item.array("options").map { it.toString().trim('"') }.filter { s -> s.isNotBlank() } }
+                .getOrNull().orEmpty()
+            if (question.isBlank() || options.size < 2) continue
+            val answerIndex = (runCatching { item.intValue("answerIndex") }.getOrNull() ?: 0).coerceIn(0, options.lastIndex)
+            val explanation = runCatching { item.str("explanation") }.getOrNull().orEmpty().trim()
+            out += LectureQuickCheck(question, options, answerIndex, explanation)
+        }
+        return out
+    }
+
+    /** 0.4.33：解析变式题。 */
+    private fun parseVariant(raw: JsonObject?): LectureVariant? {
+        if (raw == null) return null
+        return runCatching {
+            val q = raw.str("question").trim()
+            if (q.isBlank()) return@runCatching null
+            LectureVariant(
+                question = q,
+                answer = raw.str("answer").trim(),
+                hint = raw.str("hint").trim(),
+                explanation = raw.str("explanation").trim()
+            )
+        }.getOrNull()
+    }
+
+    /** 0.4.36：解析 1–3 个解法思路；空名/空思路的丢弃。 */
+    private fun parseApproaches(raw: List<JsonObject>): List<LectureApproach> {
+        val out = ArrayList<LectureApproach>()
+        for (item in raw.take(3)) {
+            out += runCatching {
+                LectureApproach(
+                    name = item.str("name").trim(),
+                    idea = item.str("idea").trim(),
+                    keySteps = item.strList("keySteps").map { it.trim() }.filter { it.isNotEmpty() }.take(6),
+                    caution = item.str("caution").trim()
+                )
+            }.getOrNull() ?: continue
+        }
+        return out.filter { it.name.isNotBlank() || it.idea.isNotBlank() }.take(3)
+    }
+
+    /**
+     * 0.4.33：互动追问 / 「没听懂」重讲。
+     * 带当前步骤与最近对话上下文，避免重复已解释内容；返回口语化补充稿 + 可选板书。
+     */
+    suspend fun followUp(
+        lesson: LectureLesson,
+        stepIndex: Int,
+        mode: FollowUpMode,
+        question: String,
+        history: List<LectureTutorTurn>,
+        model: com.tomato.clock.ai.AiModelSelection? = null
+    ): Result<LectureFollowUpReply> {
+        val step = lesson.steps.getOrNull(stepIndex.coerceIn(0, lesson.steps.lastIndex.coerceAtLeast(0)))
+            ?: return Result.failure(IllegalStateException("教案里没有这一步骤"))
+        val prompt = buildString {
+            appendLine("你是一位善于启发的学科老师，正在一对一给学生讲题。学生正在听第 ${stepIndex + 1} 步「${step.title}」。")
+            appendLine("【题目】" + lesson.problem.normalizedText.take(1200))
+            appendLine("【参考答案】" + lesson.problem.answer.take(400))
+            appendLine("【当前步骤讲解原稿】" + step.narration.take(600))
+            if (step.board.isNotBlank()) appendLine("【当前步骤板书】" + step.board.take(500))
+            // 0.4.35：追问时也带上学生相关的个人错题/笔记
+            val personal = runCatching { personalKnowledge?.retrieve(lesson.problem) }.getOrNull().orEmpty()
+            if (personal.isNotEmpty()) {
+                appendLine("【学生个人错题本 / 复习卡片（可能相关，酌情引用，不要编造）】")
+                appendLine(PersonalRagRules.format(personal))
+            }
+            appendLine("【最近对话】")
+            appendLine(LectureInteractionRules.historyBlock(history))
+            when (mode) {
+                FollowUpMode.CONFUSED ->
+                    appendLine("【学生反馈】没听懂这一步。请换一种更简单、更基础的说法重讲：先用一句大白话点明这一步在做什么，再给一个具体例子或类比，最后回到本题对应位置。不要原样重复原稿，不要一次灌太多。")
+                FollowUpMode.QUESTION ->
+                    appendLine("【学生追问】" + question.take(400) + "\n请直接、具体地回答这个问题，并结合当前步骤，必要时指出常见误区。")
+            }
+            appendLine()
+            appendLine("【要求】")
+            appendLine("1. say：给学生的口头回答，2–4 句自然口语中文，像面对面说话，60–140 字；不能出现 LaTeX、Markdown 符号；公式用中文读法。")
+            appendLine("2. board：可选的板书补充（Markdown 文本，可用 \$行内公式\$ 或 \$\$块级公式\$\$），没有就给空字符串。")
+            appendLine("3. 数学必须正确；不确定就说明不确定，不要编造。")
+            appendLine("4. 只输出合法 JSON：{\"say\":\"...\",\"board\":\"...\"}")
+        }
+        val request = ChatRequest(
+            messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
+            jsonMode = true,
+            temperature = 0.4,
+            maxTokens = 1200,
+            profile = AiTaskProfile.FAST
+        )
+        return when (val out = requestJson(request, "答疑失败", 35_000L, model)) {
+            is JsonOutcome.Ok -> {
+                val say = runCatching { out.obj.str("say") }.getOrNull().orEmpty().trim()
+                val board = runCatching { out.obj.str("board") }.getOrNull().orEmpty().trim()
+                if (say.isBlank()) Result.failure(IllegalStateException("AI 没有给出有效回复"))
+                else Result.success(LectureFollowUpReply(say = say, board = board))
+            }
+            is JsonOutcome.Err -> Result.failure(IllegalStateException(out.message))
+        }
+    }
+
+    /** 0.4.33：按需生成变式题（教案自带变式题时无需调用）。 */
+    suspend fun generateVariant(
+        lesson: LectureLesson,
+        model: com.tomato.clock.ai.AiModelSelection? = null
+    ): Result<LectureVariant> {
+        val prompt = buildString {
+            appendLine("你是学科命题老师。根据下面的题目，出一道同类变式题，只改数字或换一个问法，难度相当。")
+            appendLine("【原题】" + lesson.problem.normalizedText.take(1500))
+            appendLine("【原题答案】" + lesson.problem.answer.take(400))
+            appendLine("【关键方法】" + lesson.problem.keyMethod.take(300))
+            appendLine("【要求】")
+            appendLine("1. 变式题必须完整、可独立作答，不能依赖原题图；若原题依赖图形，请改成文字可描述的等价题。")
+            appendLine("2. 自己独立解一遍，保证 answer 正确。")
+            appendLine("3. hint 只给一句话思路提示，不泄露最终答案。")
+            appendLine("4. 只输出合法 JSON：{\"question\":\"...\",\"answer\":\"...\",\"hint\":\"...\",\"explanation\":\"...\"}")
+        }
+        val request = ChatRequest(
+            messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text(prompt))),
+            jsonMode = true,
+            temperature = 0.5,
+            maxTokens = 1400,
+            profile = AiTaskProfile.REASONING
+        )
+        return when (val out = requestJson(request, "变式题生成失败", 45_000L, model)) {
+            is JsonOutcome.Ok -> {
+                val v = parseVariant(out.obj)
+                if (v == null) Result.failure(IllegalStateException("AI 返回的变式题不完整"))
+                else Result.success(v)
+            }
+            is JsonOutcome.Err -> Result.failure(IllegalStateException(out.message))
+        }
+    }
+
 
     private fun parseOutline(arr: List<JsonObject>): List<LectureOutlineItem> =
         arr.mapNotNull { item ->
@@ -1154,3 +1660,11 @@ class LecturePipeline(
         }.take(8)
     }
 }
+
+/** 0.4.25：读题结构化输出提示词——只转写、不解答、不补全，看不清处用 [?] 标注并列入 unsure。 */
+private const val READ_JSON_PROMPT =
+    "你是严谨的学科题目 OCR 助手。只转写，不解题，不补全。\n" +
+        "输出 JSON：{\"text\":\"题干原文\",\"latex\":\"关键公式 LaTeX，没有则空字符串\",\"options\":\"选项，没有则空字符串\",\"figure\":\"图形要素，没有则空字符串\",\"unsure\":[\"看不清的位置\"]}\n" +
+        "看不清的地方在原位用 [?] 标出并列入 unsure，禁止猜测。只输出 JSON，不要额外解释。"
+
+private val readJson = Json { ignoreUnknownKeys = true; isLenient = true }

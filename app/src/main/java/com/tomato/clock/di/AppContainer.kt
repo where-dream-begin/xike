@@ -289,7 +289,19 @@ class AppContainer(private val context: Context) {
             aiClient = aiClient,
             webSearchClient = webSearchClient,
             ocrClient = lectureOcrClient,
-            now = { System.currentTimeMillis() }
+            now = { System.currentTimeMillis() },
+            // 0.4.26：设置里指定的「读题模型」优先；留空时回退到会话继承模型
+            readModel = {
+                settingsRepository.currentSnapshot().lectureReadModel.trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { com.tomato.clock.ai.AiModelSelection(model = it) }
+            },
+            // 0.4.35：备课/追问时检索学生本人错题本与复习卡片
+            personalKnowledge = com.tomato.clock.domain.lecture.PersonalKnowledgeBase(
+                reviewCardRepository = studyContainer.reviewCardRepository
+            ),
+            // 0.4.34：独立复算校验（不看参考答案再解一遍）
+            answerChecker = com.tomato.clock.domain.lecture.AiAnswerChecker(aiClient)
         )
     }
 

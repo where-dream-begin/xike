@@ -93,6 +93,10 @@ class OcrClientImpl(
         } catch (_: Exception) {
             return OcrResult.Failure("OCR 返回格式异常：请检查模型与接口是否兼容")
         }
+        // 0.4.25：输出被 max_tokens 截断时不能把半截题面当完整题目，明确失败让用户换模型或重试
+        if (finishReasonOf(responseBody).equals("length", ignoreCase = true)) {
+            return OcrResult.Failure("OCR 输出被截断：题面较长，请换用输出上限更大的 OCR 模型或重试")
+        }
         if (text.isBlank()) return OcrResult.Failure(EMPTY_RESULT_MESSAGE)
         return OcrResult.Success(text = text, model = model)
     }
@@ -145,7 +149,7 @@ private val OCR_JSON = Json {
 private const val OCR_PROMPT =
     "你是严谨的数学题 OCR 助手。请完整、准确地识别图片中的题目文字，保留公式（用 $...$ 或纯文本皆可）与选项、题号、单位；不要解答、不要编造。只输出识别到的题目文本。"
 
-private const val OCR_MAX_TOKENS = 1200
+private const val OCR_MAX_TOKENS = 2000
 private const val OCR_MAX_ERROR_BODY = 300
 
 private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
@@ -192,6 +196,13 @@ private fun parseOcrText(responseBody: String): String {
     val content = extractContentText(message["content"])
     return stripOcrCodeFence(content).trim()
 }
+
+/** 0.4.25：读取 choices[0].finish_reason（stop / length / …）；解析失败按空处理。 */
+private fun finishReasonOf(responseBody: String): String = runCatching {
+    val root = OCR_JSON.parseToJsonElement(responseBody).jsonObject
+    val choice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return@runCatching ""
+    jsonString(choice["finish_reason"]).orEmpty()
+}.getOrDefault("")
 
 /** choices[0].message.content 可为 string，也可为 [{type:"text",text:"..."}, ...] 数组。 */
 private fun extractContentText(content: JsonElement?): String = when (content) {

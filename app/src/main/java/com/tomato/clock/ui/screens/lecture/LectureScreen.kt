@@ -82,6 +82,7 @@ import com.tomato.clock.domain.lecture.LectureProblem
 import com.tomato.clock.domain.lecture.LectureSource
 import com.tomato.clock.domain.lecture.LectureStage
 import com.tomato.clock.domain.lecture.LectureStageStatus
+import com.tomato.clock.domain.lecture.PerspectiveCorners
 import com.tomato.clock.domain.lecture.LectureStep
 import com.tomato.clock.domain.strict.StrictExternalFlow
 import com.tomato.clock.domain.chat.ChatRoles
@@ -91,7 +92,7 @@ import com.tomato.clock.ui.components.GlassPrimaryButton
 import com.tomato.clock.ui.components.GlassSurface
 import com.tomato.clock.ui.components.GlassTag
 import com.tomato.clock.ui.components.GlassTopbar
-import com.tomato.clock.ui.components.InkMarkdownText
+import com.tomato.clock.ui.components.LatexMathText
 import com.tomato.clock.ui.components.InkTone
 import com.tomato.clock.ui.components.InkToneKind
 import com.tomato.clock.ui.components.LiquidGlassBackdrop
@@ -141,6 +142,9 @@ fun LectureScreen(
     var cropAutoBox by remember { mutableStateOf(CropBox.FULL) }
     var cropDialogOpen by remember { mutableStateOf(false) }
     var cropIsNew by remember { mutableStateOf(false) }
+    // 0.4.26：四角透视矫正（斜拍/弯折试卷）
+    var perspectiveOpen by remember { mutableStateOf(false) }
+
 
     fun applyPrepared(prep: PreparedImage) {
         imageBase64 = prep.base64
@@ -159,6 +163,24 @@ fun LectureScreen(
             val prep = withContext(Dispatchers.IO) { cropAndPrepare(src, box) }
             imageBusy = false
             if (prep != null) applyPrepared(prep) else imageNotice = "裁剪失败，请重试或直接使用整图"
+        }
+    }
+
+    fun applyPerspectiveAndEncode(corners: PerspectiveCorners) {
+        val src = sourceBitmap
+        perspectiveOpen = false
+        cropDialogOpen = false
+        if (src == null || src.isRecycled) return
+        scope.launch {
+            imageBusy = true
+            val prep = withContext(Dispatchers.IO) { warpAndPrepare(src, corners) }
+            imageBusy = false
+            if (prep != null) {
+                applyPrepared(prep)
+                imageNotice = "已按四角透视矫正，点「开始讲题」会先读题并让你确认题干"
+            } else {
+                imageNotice = "透视矫正失败，请重试或改用矩形裁剪/整图"
+            }
         }
     }
 
@@ -236,6 +258,9 @@ fun LectureScreen(
         inputError = null
         if (textInput.isBlank() && imageBase64 == null) {
             inputError = "先输入题目，或从相册选一张题图"
+        } else if (imageBase64 != null) {
+            // 0.4.25：有图先只读题，识别出的题面交给用户核对/修改后再进入规范题
+            vm.prepareRead(textInput, imageBase64, initialSubject, conversationContext)
         } else {
             vm.run(textInput, imageBase64, initialSubject, conversationContext)
         }
@@ -328,6 +353,11 @@ fun LectureScreen(
                     onDemoSolid = { inputError = null; vm.loadSolidDemo() }
                 )
                 LecturePhase.RUNNING -> LectureRunningPage(state, onCancel = resetToInput)
+                LecturePhase.CONFIRM -> LectureConfirmPage(
+                    state = state,
+                    onConfirm = { vm.confirmRead(it) },
+                    onBack = { vm.backToInput() }
+                )
                 LecturePhase.ERROR -> LectureErrorPage(
                     state = state,
                     onRetry = { vm.retry() },
@@ -343,7 +373,13 @@ fun LectureScreen(
                                 lesson = lesson, state = state, p = p,
                                 onOpenUrl = { url -> runCatching { uriHandler.openUri(url) }.onFailure { Toast.makeText(context, "无法打开链接", Toast.LENGTH_SHORT).show() } },
                                 onBackToEdit = resetToInput,
-                                onRetry = { vm.retry() }
+                                onRetry = { vm.retry() },
+                                onConfused = { vm.markConfused(it) },
+                                onAsk = { step, q -> vm.askQuestion(step, q) },
+                                onAnswerQuiz = { q, opt -> vm.answerQuiz(q, opt) },
+                                onRequestVariant = { vm.requestVariant() },
+                                onToggleVariant = { vm.toggleVariantAnswer() },
+                                onClearTutorError = { vm.clearTutorError() }
                             )
                         }
                     } else {
@@ -360,9 +396,21 @@ fun LectureScreen(
             autoBox = cropAutoBox,
             onConfirm = { box -> applyCropAndEncode(box) },
             onUseFull = { applyCropAndEncode(CropBox.FULL) },
+            onPerspective = {
+                cropDialogOpen = false
+                perspectiveOpen = true
+            },
             onDismiss = {
                 if (cropIsNew) applyCropAndEncode(CropBox.FULL) else cropDialogOpen = false
             }
+        )
+    }
+    if (perspectiveOpen && cropSource != null && !cropSource.isRecycled) {
+        LecturePerspectiveDialog(
+            bitmap = cropSource,
+            initial = PerspectiveCorners.fromBox(cropAutoBox),
+            onConfirm = { corners -> applyPerspectiveAndEncode(corners) },
+            onDismiss = { perspectiveOpen = false; cropDialogOpen = true }
         )
     }
 }
@@ -472,11 +520,11 @@ private fun cropAndPrepare(source: Bitmap, box: CropBox): PreparedImage? = try {
     } else {
         Bitmap.createBitmap(source, x, y, w, h)
     }
-    try {
-        prepareImageFromBitmap(cropped)
-    } finally {
-        if (cropped !== source) cropped.recycle()
-    }
+    // 0.4.25：返回的 bitmap 会作为预览被 Compose 持续绘制，绝不能在这里回收；
+    // 只有“临时裁剪图”且未被复用为返回值时才释放，否则会出现 Canvas: recycled bitmap 崩溃。
+    val prep = prepareImageFromBitmap(cropped)
+    if (cropped !== source && prep.bitmap !== cropped) cropped.recycle()
+    prep
 } catch (_: Throwable) {
     null
 }
@@ -488,8 +536,7 @@ private fun createCameraUri(context: Context): Uri {
     return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 }
 
-private fun prepareImageFromBitmap(source: Bitmap): PreparedImage {
-    val maxSide = 1600
+private fun prepareImageFromBitmap(source: Bitmap, maxSide: Int = 1600): PreparedImage {
     val w = source.width; val h = source.height
     val scaled = if (maxOf(w, h) > maxSide) {
         val ratio = maxSide.toFloat() / maxOf(w, h).toFloat()
@@ -497,8 +544,18 @@ private fun prepareImageFromBitmap(source: Bitmap): PreparedImage {
     } else source
     val out = ByteArrayOutputStream()
     scaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
-    if (scaled !== source) scaled.recycle()
+    // 0.4.25：不再回收 source——它可能是原图（「重新裁剪」还要用），也可能就是返回值（预览正在绘制）
     return PreparedImage(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP), scaled)
+}
+
+/** 0.4.26：四角透视矫正后编码——只送单题，长边放到 2048，保住公式小字与上下标。 */
+private fun warpAndPrepare(source: Bitmap, corners: PerspectiveCorners): PreparedImage? = try {
+    val warped = warpPerspective(source, corners, maxSide = 2048) ?: return null
+    val prep = prepareImageFromBitmap(warped, maxSide = 2048)
+    if (prep.bitmap !== warped) warped.recycle()
+    prep
+} catch (_: Throwable) {
+    null
 }
 
 /* ------------------------------ input page ------------------------------ */
@@ -674,6 +731,78 @@ private fun StageRail(state: LectureUiState, phase: LecturePhase) {
 private fun formatElapsed(ms: Long): String {
     val sec = (ms.coerceAtLeast(0L) / 1000L).toInt()
     return "${sec / 60}:${(sec % 60).toString().padStart(2, '0')}"
+}
+
+/* ------------------------------ confirm page ------------------------------ */
+
+/**
+ * 0.4.25：题干确认页——识别完先让用户核对/修改题面，再进入规范题与求解。
+ * 题面错一个数字，后面的规范化、求解、检索、分镜全会白跑，所以这里必须给一次人工闸门。
+ */
+@Composable
+private fun LectureConfirmPage(
+    state: LectureUiState,
+    onConfirm: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    val p = rememberGlassPalette()
+    var edited by remember(state.confirmText) { mutableStateOf(state.confirmText) }
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        GlassSurface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), strong = true) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "确认题干",
+                        fontFamily = FontFamily.Serif,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 19.sp,
+                        color = p.text
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    GlassBadge(text = state.readEngine.ifBlank { "未知引擎" })
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "识别可能出错，尤其是数字、符号与上下标。请先检查下面的题面，改好后点「确认并开始讲解」。",
+                    fontSize = 12.sp, lineHeight = 18.sp, color = p.muted
+                )
+                if (state.confirmUnsure.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "模型标注的不确定位置，请重点核对：" + state.confirmUnsure.joinToString("、"),
+                        fontSize = 12.sp, lineHeight = 18.sp, color = p.accent
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = edited,
+                    onValueChange = { edited = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 200.dp),
+                    minLines = 8,
+                    placeholder = { Text("识别出的题面为空，请手动输入题目", fontSize = 13.sp) },
+                    shape = RoundedCornerShape(14.dp)
+                )
+                Spacer(Modifier.height(14.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    GlassPrimaryButton(
+                        text = "确认并开始讲解",
+                        onClick = { onConfirm(edited) },
+                        enabled = edited.isNotBlank()
+                    )
+                    GlassPillButton(text = "返回重选", onClick = onBack)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "确认后的题面会作为本次讲解的正文；之后的规范题、求解与分镜都基于它。",
+                    fontSize = 11.sp, lineHeight = 16.sp, color = p.muted
+                )
+            }
+        }
+    }
 }
 
 /* ------------------------------ running page ------------------------------ */
@@ -871,8 +1000,15 @@ private fun LectureErrorPage(
 @Composable
 private fun LectureResultPage(
     lesson: LectureLesson, state: LectureUiState, p: GlassPalette,
-    onOpenUrl: (String) -> Unit, onBackToEdit: () -> Unit, onRetry: () -> Unit
+    onOpenUrl: (String) -> Unit, onBackToEdit: () -> Unit, onRetry: () -> Unit,
+    onConfused: (Int) -> Unit,
+    onAsk: (Int, String) -> Unit,
+    onAnswerQuiz: (Int, Int) -> Unit,
+    onRequestVariant: () -> Unit,
+    onToggleVariant: () -> Unit,
+    onClearTutorError: () -> Unit
 ) {
+    var currentStep by remember(lesson.createdAt) { mutableIntStateOf(0) }
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 30.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -897,9 +1033,26 @@ private fun LectureResultPage(
             }
         }
         ProblemCard(problem = lesson.problem, ocrText = state.ocrText, p = p)
+        LectureVerifyBanner(state = state, p = p)
+        LectureApproachCard(problem = lesson.problem, p = p)
         SourcesCard(note = lesson.retrievalNote, sources = lesson.sources, onOpenUrl = onOpenUrl, p = p)
         OutlineCard(outline = lesson.outline, lesson = lesson, p = p)
-        LecturePlayer(lesson = lesson, moreComing = !lesson.demo && !state.generationComplete && state.continuationError == null)
+        LecturePlayer(
+            lesson = lesson,
+            moreComing = !lesson.demo && !state.generationComplete && state.continuationError == null,
+            onStepChange = { currentStep = it }
+        )
+        LectureInteractionPanel(
+            state = state,
+            currentStep = currentStep,
+            steps = lesson.steps,
+            onConfused = onConfused,
+            onAsk = onAsk,
+            onAnswerQuiz = onAnswerQuiz,
+            onRequestVariant = onRequestVariant,
+            onToggleVariant = onToggleVariant,
+            onClearError = onClearTutorError
+        )
         Text("AI 讲题是学习辅助：建议跟着每一步自己再推一遍，尤其注意易错点。", fontSize = 10.5.sp, lineHeight = 17.sp, color = p.muted, modifier = Modifier.padding(horizontal = 4.dp))
     }
 }
@@ -918,7 +1071,12 @@ private fun ProblemCard(problem: LectureProblem, ocrText: String, p: GlassPalett
             Spacer(Modifier.height(10.dp))
             Text(problem.title.ifBlank { "题目" }, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 20.sp, lineHeight = 27.sp, color = p.text)
             Spacer(Modifier.height(7.dp))
-            InkMarkdownText(text = problem.normalizedText, p = p, baseSize = 15.sp, lineHeight = 25.sp)
+            LatexMathText(
+                text = problem.normalizedText,
+                dark = p.isDark,
+                fontSize = 15.sp,
+                lineHeight = 25.sp
+            )
             if (problem.knowledgePoints.isNotEmpty()) {
                 Spacer(Modifier.height(10.dp))
                 Text("知识点 · " + problem.knowledgePoints.joinToString("  ·  "), fontSize = 11.5.sp, lineHeight = 18.sp, color = p.accent)

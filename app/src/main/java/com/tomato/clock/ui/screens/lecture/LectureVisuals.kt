@@ -36,6 +36,7 @@ import com.tomato.clock.domain.lecture.LectureMarker
 import com.tomato.clock.domain.lecture.LecturePoint
 import com.tomato.clock.domain.lecture.LectureVisual
 import com.tomato.clock.domain.lecture.MathExpression
+import com.tomato.clock.domain.lecture.MathPretty
 import com.tomato.clock.ui.components.InkMarkdownText
 import com.tomato.clock.ui.theme.GlassPalette
 import com.tomato.clock.ui.theme.rememberGlassPalette
@@ -67,7 +68,7 @@ fun LectureVisualCanvas(
     fallbackBoard: String = ""
 ) {
     val p = rememberGlassPalette()
-    val prog = progress.coerceIn(0f, 1f)
+    val prog = easeOutCubic(progress.coerceIn(0f, 1f))
     val kind = visual.type.lowercase()
     if (!canRenderLectureVisual(visual)) {
         Column(modifier.fillMaxWidth()) {
@@ -77,7 +78,19 @@ fun LectureVisualCanvas(
             ) {
                 Box(
                     modifier = Modifier.fillMaxWidth().drawWithContent {
-                        clipRect(right = size.width * prog.coerceIn(0.08f, 1f)) { this@drawWithContent.drawContent() }
+                        val edge = size.width * prog.coerceIn(0.08f, 1f)
+                        clipRect(right = edge) { this@drawWithContent.drawContent() }
+                        // 0.4.28：板书书写进度线（笔尖处一条渐隐竖线），让「正在写」更有动感
+                        if (prog < 0.999f) {
+                            drawLine(
+                                color = p.accent.copy(alpha = 0.55f),
+                                start = Offset(edge, 4.dp.toPx()),
+                                end = Offset(edge, size.height - 4.dp.toPx()),
+                                strokeWidth = 1.6.dp.toPx(),
+                                cap = StrokeCap.Round
+                            )
+                            drawCircle(p.accent.copy(alpha = 0.22f), radius = 6.dp.toPx(), center = Offset(edge, size.height * 0.5f))
+                        }
                     }
                 ) {
                     InkMarkdownText(
@@ -117,7 +130,7 @@ fun LectureVisualCanvas(
 
 @Composable
 private fun VisualCaption(text: String, p: GlassPalette) {
-    Text(text = "✦ " + text, fontSize = 11.sp, lineHeight = 17.sp, color = p.muted, maxLines = 2)
+    Text(text = "✦ " + MathPretty.pretty(text), fontSize = 11.sp, lineHeight = 17.sp, color = p.muted, maxLines = 2)
 }
 
 private fun DrawScope.drawCanvasLabel(
@@ -197,6 +210,26 @@ private fun DrawScope.drawLectureGraph(v: LectureVisual, progress: Float, p: Gla
     drawCanvasLabel(formatNum(xMax), right, h - 6.dp.toPx(), p.muted, 9.5f, Paint.Align.RIGHT)
 
     val maxIndex = (samples * progress).toInt().coerceIn(1, samples)
+    // 0.4.31：先画一条淡色完整曲线（未开讲也显示图形，不再出现"只有坐标轴没有曲线"）
+    val fullPath = Path()
+    var fullStarted = false
+    for (i in 0..samples) {
+        val yv = ys[i]
+        if (yv.isNaN()) { fullStarted = false; continue }
+        val yClamped = yv.coerceIn(yMin - (yMax - yMin), yMax + (yMax - yMin))
+        val xPx = px(xMin + (xMax - xMin) * i / samples)
+        val yPx = py(yClamped).coerceIn(top - 6.dp.toPx(), bottom + 6.dp.toPx())
+        if (!fullStarted) { fullPath.moveTo(xPx, yPx); fullStarted = true } else fullPath.lineTo(xPx, yPx)
+    }
+    val previewing = progress <= 0.001f
+    clipRect(left = left - 3.dp.toPx(), top = top - 3.dp.toPx(), right = right + 3.dp.toPx(), bottom = bottom + 3.dp.toPx()) {
+        drawPath(
+            fullPath,
+            if (previewing) p.accent.copy(alpha = 0.9f) else p.accent.copy(alpha = 0.32f),
+            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
+        )
+    }
+
     val path = Path()
     var started = false
     for (i in 0..maxIndex) {
@@ -208,31 +241,38 @@ private fun DrawScope.drawLectureGraph(v: LectureVisual, progress: Float, p: Gla
         if (!started) { path.moveTo(xPx, yPx); started = true } else path.lineTo(xPx, yPx)
     }
     clipRect(left = left - 3.dp.toPx(), top = top - 3.dp.toPx(), right = right + 3.dp.toPx(), bottom = bottom + 3.dp.toPx()) {
-        drawPath(path, p.accent, style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round))
+        if (!previewing) {
+            // 0.4.28：先画一层柔和光晕再描主线，曲线更有「发光的粉笔线」质感
+            drawPath(path, p.accent.copy(alpha = 0.16f), style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round))
+            drawPath(path, p.accent, style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round))
+        }
         // 当前描点
         val lastY = ys[maxIndex]
-        if (!lastY.isNaN()) {
+        if (!lastY.isNaN() && !previewing) {
             val cx = px(xMin + (xMax - xMin) * maxIndex / samples)
             val cy = py(lastY.coerceIn(yMin, yMax))
-            drawCircle(p.accent.copy(alpha = 0.22f), radius = 9.dp.toPx(), center = Offset(cx, cy))
-            drawCircle(p.accent, radius = 4.dp.toPx(), center = Offset(cx, cy))
+            val tip = Offset(cx, cy)
+            drawCircle(p.accent.copy(alpha = 0.20f), radius = 12.dp.toPx(), center = tip)
+            drawCircle(p.accent.copy(alpha = 0.85f), radius = 4.dp.toPx(), center = tip)
+            drawCircle(p.codeFill, radius = 1.6.dp.toPx(), center = tip)
         }
     }
-    // 关键点（后半段逐渐出现，避免一开始就参考答案）
+    // 关键点（未开讲预览时全部显示；播放中后半段逐渐出现，避免一开始就参考答案）
     v.markers.forEachIndexed { idx, m ->
         val appearAt = 0.42f + idx * 0.07f
-        if (progress < appearAt || !m.x.isFinite()) return@forEachIndexed
+        if (!previewing && progress < appearAt) return@forEachIndexed
+        if (!m.x.isFinite()) return@forEachIndexed
         val xv = m.x; if (xv !in xMin..xMax) return@forEachIndexed
         val yv = m.y ?: MathExpression.evaluate(v.expression, xv) ?: return@forEachIndexed
         if (!yv.isFinite() || yv !in yMin..yMax) return@forEachIndexed
         val cx = px(xv); val cy = py(yv)
-        val alpha = ((progress - appearAt) / 0.12f).coerceIn(0f, 1f)
+        val alpha = if (previewing) 0.9f else ((progress - appearAt) / 0.12f).coerceIn(0f, 1f)
         drawCircle(p.text.copy(alpha = 0.9f * alpha), radius = 4.5.dp.toPx(), center = Offset(cx, cy))
         drawCircle(p.accent.copy(alpha = alpha), radius = 2.5.dp.toPx(), center = Offset(cx, cy))
         if (m.label.isNotBlank()) {
             val rightSide = cx > (left + right) / 2f
             val ly = if (cy - 11.dp.toPx() < top + 12.dp.toPx()) cy + 17.dp.toPx() else cy - 11.dp.toPx()
-            drawCanvasLabel(m.label, cx + if (rightSide) -5.dp.toPx() else 5.dp.toPx(), ly,
+            drawCanvasLabel(MathPretty.pretty(m.label), cx + if (rightSide) -5.dp.toPx() else 5.dp.toPx(), ly,
                 p.text.copy(alpha = alpha), 10f, if (rightSide) Paint.Align.RIGHT else Paint.Align.LEFT, true,
                 pillBackground = p.scrim.copy(alpha = 0.62f * alpha))
         }
@@ -313,16 +353,21 @@ private fun DrawScope.drawLectureGeometry(v: LectureVisual, progress: Float, p: 
         val local = ((progress * v.segments.size) - i).coerceIn(0f, 1f)
         if (local <= 0f) return@forEachIndexed
         val oa = pointOf(a); val ob = pointOf(b)
-        val end = Offset(oa.x + (ob.x - oa.x) * local, oa.y + (ob.y - oa.y) * local)
+        val eased = easeOutCubic(local)
+        val end = Offset(oa.x + (ob.x - oa.x) * eased, oa.y + (ob.y - oa.y) * eased)
+        drawLine(p.accent.copy(alpha = 0.16f), oa, end, 7.dp.toPx(), cap = StrokeCap.Round)
         drawLine(p.accent, oa, end, 2.4.dp.toPx(), cap = StrokeCap.Round)
     }
     // 点与标签
     v.points.forEachIndexed { i, pn ->
         val appear = 0.25f + i * 0.06f
         if (progress < appear) return@forEachIndexed
+        val pop = easeOutCubic(((progress - appear) / 0.10f).coerceIn(0f, 1f))
         val o = pointOf(pn)
-        drawCircle(p.text.copy(alpha = 0.92f), radius = 4.2.dp.toPx(), center = o)
-        drawCircle(p.accent, radius = 2.4.dp.toPx(), center = o)
+        val pr = 4.2.dp.toPx() * (0.7f + 0.3f * pop)
+        drawCircle(p.accent.copy(alpha = 0.18f * pop), radius = 9.dp.toPx(), center = o)
+        drawCircle(p.text.copy(alpha = 0.92f * pop), radius = pr, center = o)
+        drawCircle(p.accent.copy(alpha = pop), radius = 2.4.dp.toPx(), center = o)
         val label = pn.label.ifBlank { pn.id }
         if (label.isNotBlank()) {
             // 0.3.0 真机：最右端点的标签默认向右画会被画布裁掉（「第二段末」只剩「第」）。
@@ -331,8 +376,8 @@ private fun DrawScope.drawLectureGeometry(v: LectureVisual, progress: Float, p: 
             drawCanvasLabel(
                 label,
                 o.x + if (nearRight) -6.dp.toPx() else 6.dp.toPx(),
-                (o.y - 7.dp.toPx()).coerceAtLeast(top + 11.dp.toPx()),
-                p.text,
+                ((o.y - 7.dp.toPx()) - (1f - pop) * 6.dp.toPx()).coerceAtLeast(top + 11.dp.toPx()),
+                p.text.copy(alpha = pop),
                 11f,
                 align = if (nearRight) Paint.Align.RIGHT else Paint.Align.LEFT,
                 bold = true

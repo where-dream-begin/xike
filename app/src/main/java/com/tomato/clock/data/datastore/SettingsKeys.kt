@@ -1,6 +1,7 @@
 package com.tomato.clock.data.datastore
 
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -53,6 +54,12 @@ object SettingsKeys {
     val STRICT_MODE_ENABLED = booleanPreferencesKey("strict_mode_enabled")
     // 0.4.2 支付后自动记账（通知监听 / 无障碍读到支付宝·微信付款成功即入账）
     val AUTO_RECORD_ENABLED = booleanPreferencesKey("auto_record_enabled")
+    // 0.4.26：讲题读题专用模型（留空 = 跟随当前会话模型）
+    val LECTURE_READ_MODEL = stringPreferencesKey("lecture_read_model")
+    // 0.4.27：AI 讲题朗读倍速（0.5–3.0，1.0 = 原速）
+    val LECTURE_SPEED = floatPreferencesKey("lecture_speed")
+    // 0.4.28：厂商自启动设置无法程序化查询，由用户在厂商页面开启后手动确认
+    val AUTOSTART_CONFIRMED = booleanPreferencesKey("autostart_confirmed")
     // 0.4.23：自动记账通道健康度
     val PAYMENT_LAST_CAPTURE_AT = longPreferencesKey("payment_last_capture_at")
     val PAYMENT_LAST_CAPTURE_CHANNEL = stringPreferencesKey("payment_last_capture_channel")

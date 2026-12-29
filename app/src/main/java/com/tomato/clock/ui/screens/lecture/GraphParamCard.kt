@@ -37,6 +37,7 @@ import com.tomato.clock.domain.lecture.GraphFactsAnalyzer
 import com.tomato.clock.domain.lecture.LectureParam
 import com.tomato.clock.domain.lecture.LectureStep
 import com.tomato.clock.domain.lecture.MathExpression
+import com.tomato.clock.domain.lecture.MathPretty
 import com.tomato.clock.domain.lecture.fmtNumber
 import com.tomato.clock.ui.theme.GlassPalette
 import com.tomato.clock.ui.theme.rememberGlassPalette
@@ -81,7 +82,7 @@ fun LectureGraphCard(step: LectureStep, progress: Float, modifier: Modifier = Mo
             FactsRow(facts, p)
             Spacer(Modifier.height(5.dp))
             Text(
-                "拖动滑块看图像怎么变 · " + facts.openingText,
+                MathPretty.pretty("拖动滑块看图像怎么变 · " + facts.openingText),
                 fontSize = 10.sp, color = p.muted
             )
         }
@@ -157,6 +158,6 @@ private fun FactCell(title: String, value: String, p: GlassPalette, modifier: Mo
     ) {
         Text(title, fontSize = 9.sp, color = p.muted)
         Spacer(Modifier.height(2.dp))
-        Text(value, fontSize = 11.5.sp, color = p.text, fontWeight = FontWeight.SemiBold)
+        Text(MathPretty.pretty(value), fontSize = 11.5.sp, color = p.text, fontWeight = FontWeight.SemiBold)
     }
 }

@@ -58,6 +58,8 @@ import com.tomato.clock.ui.screens.budget.BudgetScreen
 import com.tomato.clock.ui.screens.chat.ChatScreen
 import com.tomato.clock.ui.screens.dashboard.DashboardScreen
 import com.tomato.clock.ui.screens.backup.SettingsScreen
+import com.tomato.clock.ui.screens.guide.GuideScreen
+import com.tomato.clock.ui.screens.permission.PermissionCenterScreen
 import com.tomato.clock.ui.screens.focus.FocusScreen
 import com.tomato.clock.ui.screens.goal.GoalDetailScreen
 import com.tomato.clock.ui.screens.goal.GoalInputScreen
@@ -422,6 +424,7 @@ private fun TomatoApp() {
             composable("todos") {
                 TodoListScreen(
                     onOpenHealth = { navController.navigate("health") },
+                    onOpenGuide = { navController.navigate("guide") },
                     onReview = { reviewVm.startReview(it) },
                     onOpenTodoChat = { id -> navController.navigate("chat?scopeType=2&scopeId=$id") },
                     onOpenReview = { navController.navigate("review") },
@@ -494,7 +497,23 @@ private fun TomatoApp() {
             composable("settings") {
                 SettingsScreen(
                     onClose = { navController.popBackStack() },
-                    onOpenHealth = { navController.navigate("health") }
+                    onOpenHealth = { navController.navigate("health") },
+                    onOpenGuide = { navController.navigate("guide") },
+                    onOpenPermissions = { navController.navigate("permissions") }
+                )
+            }
+            // 0.4.27：用户指引与权限中心（全部系统授权集中一页）
+            composable("guide") {
+                GuideScreen(
+                    onClose = { navController.popBackStack() },
+                    onOpenPermissions = { navController.navigate("permissions") },
+                    onOpenHome = { navController.popBackStack() }
+                )
+            }
+            composable("permissions") {
+                PermissionCenterScreen(
+                    onClose = { navController.popBackStack() },
+                    onOpenGuide = { navController.navigate("guide") }
                 )
             }
             composable("budget") {

@@ -69,7 +69,7 @@ class LectureTts(context: Context) {
             val lang = e.setLanguage(Locale.CHINA)
             val ok = lang != TextToSpeech.LANG_MISSING_DATA && lang != TextToSpeech.LANG_NOT_SUPPORTED
             if (ok) {
-                e.setSpeechRate(0.95f)
+                e.setSpeechRate(0.95f * speed)
                 e.setPitch(1.0f)
             }
             ok
@@ -78,11 +78,21 @@ class LectureTts(context: Context) {
         }
     }
 
+    /** 0.4.27：朗读倍速（1.0 = 原速）；与云 TTS 片段的播放速度保持一致 */
+    @Volatile
+    var speed: Float = 1f
+        set(value) {
+            field = value.coerceIn(0.5f, 3.0f)
+            val e = engine ?: return
+            runCatching { e.setSpeechRate(0.95f * field) }
+        }
+
     /** 仅当引擎已就绪且中文可用时开始朗读；返回 false 则播放器按定时自动播放 */
     fun speak(utteranceId: String, text: String): Boolean {
         val e = engine ?: return false
         if (!ready) return false
         return try {
+            runCatching { e.setSpeechRate(0.95f * speed) }
             val r = e.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
             r == TextToSpeech.SUCCESS
         } catch (_: Throwable) {

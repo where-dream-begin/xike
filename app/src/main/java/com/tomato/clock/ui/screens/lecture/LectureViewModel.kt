@@ -3,7 +3,13 @@ package com.tomato.clock.ui.screens.lecture
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.tomato.clock.ai.AiModelSelection
+import com.tomato.clock.domain.lecture.FollowUpMode
 import com.tomato.clock.domain.lecture.LectureActivity
+import com.tomato.clock.domain.lecture.LectureQuickCheck
+import com.tomato.clock.domain.lecture.LectureTutorTurn
+import com.tomato.clock.domain.lecture.LectureVariant
+import com.tomato.clock.domain.lecture.LectureInteractionRules
+import com.tomato.clock.domain.lecture.LectureVerifyStatus
 import com.tomato.clock.domain.lecture.LectureCheckpoint
 import com.tomato.clock.domain.lecture.LectureDemo
 import com.tomato.clock.domain.lecture.LectureEvent
@@ -12,6 +18,7 @@ import com.tomato.clock.domain.lecture.LectureLesson
 import com.tomato.clock.domain.lecture.LectureOutlineItem
 import com.tomato.clock.domain.lecture.LecturePipeline
 import com.tomato.clock.domain.lecture.LectureProblem
+import com.tomato.clock.domain.lecture.LectureReadOutcome
 import com.tomato.clock.domain.lecture.LectureResult
 import com.tomato.clock.domain.lecture.LectureScenesDemo
 import com.tomato.clock.domain.lecture.LectureSource
@@ -26,8 +33,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-/** 讲题页阶段：输入 → 自动流程运行中 → 教案就绪（可授课）/ 失败可重试 */
-enum class LecturePhase { INPUT, RUNNING, READY, ERROR }
+/**
+ * 讲题页阶段：输入 → 自动流程运行中 → 教案就绪（可授课）/ 失败可重试。
+ * 0.4.25：有图片时先进入 [CONFIRM] 让用户核对题干，确认后再跑规范题/检索/备课。
+ */
+enum class LecturePhase { INPUT, RUNNING, CONFIRM, READY, ERROR }
 
 data class LectureUiState(
     val phase: LecturePhase = LecturePhase.INPUT,
@@ -66,7 +76,26 @@ data class LectureUiState(
     /** 边讲边写时续写失败：已得到的步骤仍可播放，点「继续续写」从断点重试 */
     val continuationError: String? = null,
     /** 失败重试会从哪一步接着做（供失败页/续写提示展示） */
-    val resumeLabel: String = ""
+    val resumeLabel: String = "",
+    /** 0.4.25：题干确认页——识别出的题面（可编辑）、模型自标的不确定位置、最终读题引擎 */
+    val confirmText: String = "",
+    val confirmUnsure: List<String> = emptyList(),
+    val readEngine: String = "",
+    /** 0.4.33：互动讲题——随堂小测、变式题、追问/没听懂多轮对话状态 */
+    val quickChecks: List<LectureQuickCheck> = emptyList(),
+    val variant: LectureVariant? = null,
+    val quizAnswers: Map<Int, Int> = emptyMap(),
+    val tutorTurns: List<LectureTutorTurn> = emptyList(),
+    val tutorBusy: Boolean = false,
+    val tutorError: String? = null,
+    val confusedSteps: Set<Int> = emptySet(),
+    val variantBusy: Boolean = false,
+    val variantError: String? = null,
+    val variantRevealed: Boolean = false,
+    /** 0.4.34：独立复算校验结果 */
+    val verifyStatus: LectureVerifyStatus? = null,
+    val verifyNote: String = "",
+    val verifySecondAnswer: String = ""
 )
 
 /**
@@ -84,6 +113,7 @@ class LectureViewModel(
     val state: StateFlow<LectureUiState> = _state
 
     private var runJob: Job? = null
+    private var readJob: Job? = null
     private var runToken: Long = 0L
 
     /** 同一次讲解的断点；重试复用，重新出题/换道题才换新。 */
@@ -139,6 +169,99 @@ class LectureViewModel(
         launchRun(cleanText, image, subjectHint.trim(), conversationContext.trim())
     }
 
+    /**
+     * 0.4.25：先只读题，识别完把题面交给用户核对/修改，再进入规范题。
+     * 只在有图片时调用——纯文字输入用户已经自己写过，不需要多一步确认。
+     */
+    fun prepareRead(
+        text: String,
+        imageBase64Jpeg: String?,
+        subjectHint: String = "",
+        conversationContext: String = ""
+    ) {
+        val cleanText = text.trim()
+        val image = imageBase64Jpeg?.takeIf { it.isNotBlank() } ?: return
+        readJob?.cancel()
+        runJob?.cancel()
+        checkpoint = LectureCheckpoint()
+        runModel = runCatching { inheritedSelection() }.getOrNull()
+        stageStartedAt.clear()
+        startTicker()
+        _state.value = LectureUiState(
+            phase = LecturePhase.RUNNING,
+            originalText = cleanText,
+            lastText = cleanText,
+            lastImage = image,
+            lastSubject = subjectHint.trim(),
+            lastConversationContext = conversationContext.trim(),
+            liveLog = listOf("开始读题，识别题图"),
+            activities = listOf(LectureActivity(0L, LectureStage.READ, "开始读题，识别题图")),
+            generationComplete = false
+        )
+        readJob = viewModelScope.launch {
+            val outcome = pipeline.readQuestionOnly(
+                LectureInput(
+                    text = cleanText,
+                    imageBase64Jpeg = image,
+                    subjectHint = subjectHint.trim(),
+                    inheritedModel = runModel
+                )
+            ) { event -> _state.update { applyEvent(it, event) } }
+            stopTicker()
+            when (outcome) {
+                is LectureReadOutcome.Success -> _state.update {
+                    it.copy(
+                        phase = LecturePhase.CONFIRM,
+                        confirmText = outcome.raw,
+                        confirmUnsure = outcome.unsure,
+                        readEngine = outcome.engine,
+                        originalText = outcome.raw,
+                        ocrText = outcome.ocrText,
+                        errorMessage = null,
+                        errorStage = null
+                    )
+                }
+                is LectureReadOutcome.Failure -> _state.update {
+                    it.copy(
+                        phase = LecturePhase.ERROR,
+                        errorMessage = outcome.message,
+                        errorStage = LectureStage.READ
+                    )
+                }
+            }
+        }
+    }
+
+    /** 用户确认（可编辑）题干后，从规范题继续；读题结果写入断点，重试时不再重复识别。 */
+    fun confirmRead(editedText: String) {
+        val text = editedText.trim()
+        if (text.isEmpty()) return
+        checkpoint.readDone = true
+        checkpoint.raw = text
+        checkpoint.ocrText = ""
+        checkpoint.readNote = "已确认题干（用户核对）"
+        _state.update {
+            it.copy(
+                phase = LecturePhase.RUNNING,
+                confirmText = text,
+                originalText = text,
+                liveLog = appendLog(it.liveLog, "题干已确认，开始规范题"),
+                activities = it.activities + LectureActivity(
+                    it.liveElapsedMs, LectureStage.READ, "题干已确认", done = true
+                )
+            )
+        }
+        launchRun(text, null, _state.value.lastSubject, _state.value.lastConversationContext)
+    }
+
+    /** 识别有误时回到输入页重新选图/改字。 */
+    fun backToInput() {
+        readJob?.cancel()
+        runJob?.cancel()
+        stopTicker()
+        _state.value = LectureUiState()
+    }
+
     private fun launchRun(cleanText: String, image: String?, subject: String, context: String) {
         val token = ++runToken
         runJob?.cancel()
@@ -167,6 +290,8 @@ class LectureViewModel(
                                 sources = lesson.sources,
                                 retrievalNote = lesson.retrievalNote,
                                 outline = lesson.outline,
+                                quickChecks = lesson.quickChecks.ifEmpty { it.quickChecks },
+                                variant = lesson.variant ?: it.variant,
                                 errorMessage = null,
                                 errorStage = null,
                                 activeStage = LectureStage.TEACH,
@@ -273,6 +398,8 @@ class LectureViewModel(
             retrievalNote = lesson.retrievalNote,
             outline = lesson.outline,
             lesson = lesson,
+            quickChecks = lesson.quickChecks,
+            variant = lesson.variant,
             generationComplete = true,
             generatedSteps = lesson.steps.size,
             plannedSteps = maxOf(lesson.outline.size, lesson.steps.size)
@@ -305,10 +432,111 @@ class LectureViewModel(
             retrievalNote = lesson.retrievalNote,
             outline = lesson.outline,
             lesson = lesson,
+            quickChecks = lesson.quickChecks,
+            variant = lesson.variant,
             generationComplete = true,
             generatedSteps = lesson.steps.size,
             plannedSteps = maxOf(lesson.outline.size, lesson.steps.size)
         )
+    }
+
+    /* ------------------------- 0.4.33：互动讲题 ------------------------- */
+
+    /** 学生点「没听懂」：记下卡住的步骤，并让 AI 换一种更简单的方式重讲。 */
+    fun markConfused(stepIndex: Int) = requestFollowUp(stepIndex, FollowUpMode.CONFUSED, "")
+
+    /** 学生追问：结合当前步骤与最近对话回答。 */
+    fun askQuestion(stepIndex: Int, question: String) {
+        val q = question.trim()
+        if (q.isEmpty()) return
+        requestFollowUp(stepIndex, FollowUpMode.QUESTION, q)
+    }
+
+    fun clearTutorError() {
+        _state.update { it.copy(tutorError = null) }
+    }
+
+    private fun requestFollowUp(stepIndex: Int, mode: FollowUpMode, question: String) {
+        val s = _state.value
+        val lesson = s.lesson ?: return
+        if (s.tutorBusy) return
+        val shown = when (mode) {
+            FollowUpMode.CONFUSED -> "没听懂，请换一种更简单的方式再讲讲这一步"
+            FollowUpMode.QUESTION -> question
+        }
+        val userTurn = LectureTutorTurn(
+            role = "user", text = shown, stepIndex = stepIndex,
+            label = if (mode == FollowUpMode.CONFUSED) "没听懂" else "追问"
+        )
+        _state.update { st ->
+            st.copy(
+                tutorTurns = LectureInteractionRules.appendTurn(st.tutorTurns, userTurn),
+                tutorBusy = true,
+                tutorError = null,
+                confusedSteps = if (mode == FollowUpMode.CONFUSED) st.confusedSteps + stepIndex else st.confusedSteps
+            )
+        }
+        viewModelScope.launch {
+            val history = _state.value.tutorTurns
+            val result = runCatching { pipeline.followUp(lesson, stepIndex, mode, question, history, runModel) }
+            val inner = result.getOrNull()
+            if (inner == null) {
+                _state.update { it.copy(tutorBusy = false, tutorError = result.exceptionOrNull()?.message ?: "答疑失败，请重试") }
+                return@launch
+            }
+            inner.onSuccess { reply ->
+                _state.update { st ->
+                    st.copy(
+                        tutorTurns = LectureInteractionRules.appendTurn(
+                            st.tutorTurns,
+                            LectureTutorTurn(role = "ai", text = reply.say, stepIndex = stepIndex, board = reply.board)
+                        ),
+                        tutorBusy = false,
+                        tutorError = null
+                    )
+                }
+            }.onFailure { e ->
+                _state.update { it.copy(tutorBusy = false, tutorError = e.message ?: "答疑失败，请重试") }
+            }
+        }
+    }
+
+    /** 随堂小测作答（只记第一次选择）。 */
+    fun answerQuiz(quizIndex: Int, optionIndex: Int) {
+        _state.update { st ->
+            if (st.quizAnswers.containsKey(quizIndex)) st
+            else st.copy(quizAnswers = st.quizAnswers + (quizIndex to optionIndex))
+        }
+    }
+
+    /** 请求变式题：教案自带就用自带，否则按需让 AI 生成。 */
+    fun requestVariant() {
+        val s = _state.value
+        val lesson = s.lesson ?: return
+        if (s.variantBusy) return
+        val existing = s.variant
+        if (existing != null && existing.question.isNotBlank()) {
+            _state.update { it.copy(variantRevealed = false, variantError = null) }
+            return
+        }
+        _state.update { it.copy(variantBusy = true, variantError = null) }
+        viewModelScope.launch {
+            val result = runCatching { pipeline.generateVariant(lesson, runModel) }
+            val inner = result.getOrNull()
+            if (inner == null) {
+                _state.update { it.copy(variantBusy = false, variantError = result.exceptionOrNull()?.message ?: "变式题生成失败") }
+                return@launch
+            }
+            inner.onSuccess { v ->
+                _state.update { it.copy(variant = v, variantBusy = false, variantError = null) }
+            }.onFailure { e ->
+                _state.update { it.copy(variantBusy = false, variantError = e.message ?: "变式题生成失败") }
+            }
+        }
+    }
+
+    fun toggleVariantAnswer() {
+        _state.update { it.copy(variantRevealed = !it.variantRevealed, variantError = null) }
     }
 
     fun reset() {
@@ -386,10 +614,13 @@ class LectureViewModel(
             liveLog = appendLog(s.liveLog, e.text)
         )
         is LectureEvent.Read -> s.copy(originalText = e.originalText, ocrText = e.ocrText)
+        is LectureEvent.Verified -> s.copy(verifyStatus = e.status, verifyNote = e.note, verifySecondAnswer = e.secondAnswer)
         is LectureEvent.Normalized -> s.copy(problem = e.problem)
         is LectureEvent.Retrieved -> s.copy(sources = e.sources, retrievalNote = e.note)
         is LectureEvent.Prepared -> s.copy(outline = e.outline)
-        is LectureEvent.LessonDraft -> s.copy(
+        is LectureEvent.LessonDraft -> {
+            val sameLesson = s.lesson != null && s.lesson.createdAt == e.lesson.createdAt
+            s.copy(
             // 第一段写完就进入授课页；后续段继续到达时同一播放器原地追加时间轴。
             phase = LecturePhase.READY,
             lesson = e.lesson,
@@ -398,6 +629,13 @@ class LectureViewModel(
             sources = e.lesson.sources,
             retrievalNote = e.lesson.retrievalNote,
             outline = e.lesson.outline,
+            quickChecks = e.lesson.quickChecks.ifEmpty { if (sameLesson) s.quickChecks else emptyList() },
+            variant = e.lesson.variant ?: if (sameLesson) s.variant else null,
+            tutorTurns = if (sameLesson) s.tutorTurns else emptyList(),
+            confusedSteps = if (sameLesson) s.confusedSteps else emptySet(),
+            quizAnswers = if (sameLesson) s.quizAnswers else emptyMap(),
+            variantError = if (sameLesson) s.variantError else null,
+            variantRevealed = if (sameLesson) s.variantRevealed else false,
             generationComplete = e.complete,
             generatedSteps = e.generatedSteps,
             plannedSteps = e.plannedSteps,
@@ -408,5 +646,6 @@ class LectureViewModel(
             stages = if (e.complete) s.stages + (LectureStage.TEACH to LectureStageStatus.RUNNING) else s.stages,
             resumeLabel = checkpoint.resumeLabel
         )
+        }
     }
 }

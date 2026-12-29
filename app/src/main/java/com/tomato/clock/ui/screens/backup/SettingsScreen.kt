@@ -59,7 +59,13 @@ import kotlinx.coroutines.launch
 
 /** 设置页（液态玻璃统一版）：数据备份 + AI 配置 + Health Connect 健康同步 + 保活自检 */
 @Composable
-fun SettingsScreen(onClose: () -> Unit, onOpenHealth: (() -> Unit)? = null) {
+fun SettingsScreen(
+    onClose: () -> Unit,
+    onOpenHealth: (() -> Unit)? = null,
+    /** 0.4.27：使用指引 / 权限中心入口（全部系统授权集中一页） */
+    onOpenGuide: (() -> Unit)? = null,
+    onOpenPermissions: (() -> Unit)? = null
+) {
     val context = LocalContext.current
     val container = context.appContainer
     val vm: BackupViewModel = viewModel { BackupViewModel(context.applicationContext) }
@@ -152,9 +158,28 @@ fun SettingsScreen(onClose: () -> Unit, onOpenHealth: (() -> Unit)? = null) {
                 .padding(horizontal = 14.dp).padding(bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // 0.4.27：使用指引与权限中心入口（放在最上方，新用户一眼可见）
+            if (onOpenGuide != null || onOpenPermissions != null) {
+                GlassSurface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("新手与权限", fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = p.text)
+                        GlassHairline()
+                        Text(
+                            "第一次用建议先看使用指引；提醒不响、自动记账失效、悬浮窗不可用等问题，去「权限中心」一页排查全部授权。",
+                            fontSize = 12.sp, lineHeight = 18.sp, color = p.muted
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (onOpenGuide != null) GlassPillButton(text = "使用指引", onClick = onOpenGuide)
+                            if (onOpenPermissions != null) GlassPillButton(text = "权限中心", onClick = onOpenPermissions)
+                        }
+                    }
+                }
+            }
             BackupSection(vm)
             // 0.4.23：版本更新检查（自动检查 + 大陆镜像优先）
             UpdateSection(appVersion = appVersion)
+            // 0.4.26：讲题读题模型独立指定
+            LectureReadModelSection()
 
             // —— 0.4.2 严格模式（与首页共用同一张开关卡片） ——
             GlassSectionHead("严格模式")

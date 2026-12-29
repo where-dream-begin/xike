@@ -931,3 +931,82 @@ easoningTokens；全量单测 515/515 通过。
 - **原因**：仓库 `where-dream-begin/xike` 尚未发布任何 Release 或 tag，`repos/{owner}/{repo}/releases/latest` 必然 404；原逻辑把 404 当普通网络错误。
 - **解决方法**：Release 接口 404 时回退 tags 接口取最高 `vX.Y.Z` 语义化 tag；没有 Release/tag 时给出明确文案，引导作者发布 Release（附 APK 资产）。真正的在线更新仍需先发布至少一个 Release 并上传 APK。
 - **守则**：任何依赖远端发布状态的自动检查功能，先确认远端是否已有 Release/tag；对 404 与网络超时要区分提示，并提供可行降级路径。
+
+## E-177：读题 JSON 拼接误把 List 传给字符串参数（已解决）
+
+- **现象**：`LecturePipeline.parseReadJson` 编译报 `Argument type mismatch: actual type is 'List<String>', but 'String' was expected`。
+- **原因**：`ParsedRead(listOf(text) + extra, unsure)` 的第一个参数需要合并后的题面字符串，却直接传了列表。
+- **解决方法**：改为 `ParsedRead((listOf(text) + extra).joinToString("\n"), unsure)`。
+- **附带发现**：截断重试单测最初期望 2 次调用，实际 4 次——继承模型与自动挑选模型各完成一轮「首次 + 截断重试」，属预期行为，已按实际断言并注释。
+- **守则**：数据类构造前先确认字段类型（字符串 vs 列表）；对“重试 + 多引擎回退”叠加的调用次数，断言要按引擎数量乘算。
+
+## E-178：讲题裁剪后 `Canvas: trying to use a recycled bitmap` 崩溃（已解决）
+
+- **现象**：讲题页选图/裁剪后偶发闪退，logcat 为 `java.lang.RuntimeException: Canvas: trying to use a recycled bitmap`，栈在 `BitmapPainter.onDraw`。
+- **原因**：`cropAndPrepare` 的 `finally` 会把「临时裁剪图」回收，但当长边 ≤1600 时该图正是 `prepareImageFromBitmap` 的返回值，同时被 `imagePreview` 拿去绘制；另外 `prepareImageFromBitmap` 在放大时会回收传入的 `source`，可能把原图（「重新裁剪」还要用）一起回收。
+- **解决方法**：返回的 bitmap 所有权交给调用方/预览，绝不在工具函数里回收；`cropAndPrepare` 仅在「裁剪图既不是原图、也不是返回值」时回收；`prepareImageFromBitmap` 不再回收 source。
+- **守则**：Bitmap 只在“确定没有任何 View/Painter 仍持有”时回收；凡是会作为 Compose `ImageBitmap` 显示的位图，一律不回收，宁可交给 GC。
+
+## E-179：新增构造参数导致既有测试尾随 lambda 类型错（已解决）
+
+- **现象**：给 `LecturePipeline` 追加 `readModel: suspend () -> AiModelSelection?` 后，`LecturePipeline(ai, null, null) { at }` 批量报 `Return type mismatch: expected AiModelSelection?, actual Long`。
+- **原因**：Kotlin 尾随 lambda 永远绑定最后一个参数；新参数放在末尾后，原本传 `now` 的 lambda 变成了传 `readModel`。
+- **解决方法**：把 `readModel` 放到 `now` 之前（`now` 保持最后），既有调用无需修改；测试替身同理把可选参数放到函数参数之前。
+- **附带**：`PerspectiveCrop.drag` 最初用 `min(相邻两点)` 限制角点，导致左上角纵向下限被右上角 y=0 压成负数，测试暴露后改为“只约束水平相邻 x 与垂直相邻 y”。
+- **守则**：给公开构造/函数追加参数时优先插在最后一个 lambda 参数之前，避免破坏所有尾随 lambda 调用点。
+
+## E-180：MediaPlayer 无 `setPlaybackSpeed`、`InkToneKind` 包路径写错导致编译失败（已解决）
+
+- **现象**：`LectureNarrator` 报 `Unresolved reference 'setPlaybackSpeed'`；`PermissionCenterScreen` / `GuideScreen` 的 `InkToneKind` 导入错误；`internal buildPermissionRows` 暴露私有类型 `PermRow/PermGroup`。
+- **原因**：Android `MediaPlayer` 变速 API 是 `setPlaybackParams(PlaybackParams().setSpeed(x))`，不存在 `setPlaybackSpeed`；`InkToneKind` 位于 `ui.components` 而非 `ui.theme`；`PermRow`、`PermGroup` 声明为 private 而函数为 internal。
+- **解决方法**：改用 `setPlaybackParams`；修正导入；将 `PermRow`、`PermGroup` 提升为 internal。
+- **守则**：调用平台 API 前先确认真实方法名；跨文件复用的数据类与枚举可见性要与使用它们的函数一致（同为 internal）。
+
+## E-181：`KeepAliveChecker` 同步调用挂起 `currentSnapshot()` 与缺少 `KeepAliveItem` 导入（已解决）
+
+- **现象**：编译报 `Suspend function 'currentSnapshot' can only be called from a coroutine`；`HealthCheckScreen` 报 `Unresolved reference 'KeepAliveItem'`。
+- **原因**：`KeepAliveChecker` 是同步类，直接调用挂起函数；重写 `HealthCheckScreen` 时漏了 `KeepAliveItem` 导入。
+- **解决方法**：`KeepAliveChecker` 增加 `autostartConfirmed` 构造参数，由 `HealthCheckScreen` 在 `LaunchedEffect` 中读取设置后传入；补回 `KeepAliveItem` 导入。
+- **守则**：同步工具类不要直接调用挂起的数据层函数，把状态通过参数注入；重写文件时核对全部被引用的类型导入。
+
+## E-182：外层可滚动页面内嵌 LazyColumn 必须给定高度（已规避）
+
+- **背景**：`0.4.29` 在讲题结果页（整页 `verticalScroll`）的播放器里新增步骤滚动区 `LazyColumn`。
+- **风险**：可滚动组件嵌套时，若子列表没有固定高度，Compose 会按无限最大高度测量并抛出异常。
+- **处理**：步骤滚动区使用固定高度 `height(252.dp)` 的 `Box` 包裹，外层页面保持 `verticalScroll`，真机启动与编译均正常。
+- **守则**：在 `verticalScroll` 中嵌入 `LazyColumn` 必须设置固定高度或 `heightIn(max=...)`，否则会测量崩溃。
+
+## E-183：自动滚动定位偏移与状态对象改名的遗漏引用（已解决）
+
+- **现象**：编译报 `Unresolved reference 'progress' / 'spoken'`（播放器末尾「重播」按钮仍引用旧局部变量）；另发现步骤列表自动滚动位置不对——`animateScrollToItem(current.stepIndex)` 未计入朗读稿、板书、表头这些前置 item。
+- **原因**：状态重构为 `progressState/spokenState` 后遗漏最后一处引用；LazyColumn 步骤起始下标为 `2 + (板书 ? 1 : 0)`，不能直接用步骤下标。
+- **解决方法**：重播按钮改为写 `progressState.floatValue / spokenState.intValue`；自动滚动使用 `stepStartIndex + current.stepIndex`，并在 `isScrollInProgress` 时跳过、用 `runCatching` 包住。
+- **守则**：重构状态变量名后全局搜索旧名称确认无遗漏；LazyColumn 混合固定头部与动态条目时务必维护“条目起始偏移”。
+
+## E-184：函数图像在未开讲时空白（只显示坐标轴）+ MathPretty 排版细节（已解决）
+
+- **现象**：讲题结果页/播放器函数图像区域只有坐标轴和刻度，没有抛物线；用户反馈“显示不全、观感难受”。另外 `MathPretty` 测试出现 `(1)/(2)`、嵌套上标 `e^{-t^2}`、`x ∈ [0,3]` 空格等期望不一致。
+- **原因**：`drawLectureGraph` 用 `progress` 控制描线进度，`progress=0` 时 `maxIndex` 被钳到 1，`path` 只含第一个点；关键点也要进度到 0.42 后才出现。`MathPretty` 转换顺序先外层幂后内层单字符幂，且未包含已有上标字符的透传映射。
+- **解决方法**：图像先画完整淡色曲线，预览态（progress≈0）全亮显示并展示全部关键点，播放中叠加高亮进度描线；`MathPretty` 先转单字符幂/下标再转花括号幂，补充 `t/r/d/c/e/...` 与已有上标字符映射、集合符两侧去空格，并修正单测期望。
+- **守则**：进度驱动的图形动画必须为“0 进度”设计预览态，否则首屏会缺内容；写公式转换时按从内到外顺序处理嵌套结构。
+
+## E-185：Kotlin 字符串 `$` 被当作模板插值导致单测编译失败（已解决）
+
+- **现象**：`LatexHtmlTest` 编译报 `Unresolved reference 'a'`（`"公式 $a^2+b^2=c^2$ 成立"`）。
+- **原因**：Kotlin 双引号字符串里 `$a` 被解析为变量模板，而这里本意是 LaTeX 定界符。
+- **解决方法**：测试字面量中的 `$` 统一写成 `\$`（`"\$a^2...\$"`、`"\$\$...\$\$"`）。
+- **守则**：Kotlin 字符串里出现字面 `$`（尤其是 LaTeX/正则/金额）必须转义 `\$`，或在多行原始字符串中处理。
+
+## E-186：编辑 `LectureViewModel` 时误写入占位文本导致代码损坏（已解决）
+
+- **现象**：一次 `Edit` 的 `new_string` 误写成占位符，替换掉了 `Success` 分支里的 `outline/errorMessage` 两行，产生非法 Kotlin。
+- **原因**：批量编辑时参数填写错误。
+- **解决方法**：立即读取该区域，按原逻辑恢复 `outline = lesson.outline`、`errorMessage = null`，并补入 `quickChecks/variant` 赋值；随后编译通过。
+- **守则**：每次编辑后核对替换内容是否为完整有效代码；编译前先检查关键分支的 diff，避免占位/草稿文本进入源码。
+
+## E-187：流水线新增独立复算 AI 调用导致 12 个既有单测失败（已解决）
+
+- **现象**：接入 0.4.34 后 `LecturePipelineTest` / `LecturePipelineResumeTest` 共 12 项失败，集中在断言 AI 调用次数为 2、`jsonRequests[1]` 为备课请求等。
+- **原因**：流水线在规范题后新增了一次复算请求，破坏了测试假 AiClient 的“按调用顺序返回规范化/备课结果”约定，`requests[1]` 被复算请求挤占。
+- **解决方法**：改为依赖注入 `LectureAnswerChecker`（默认 `null` 跳过校验，保持旧测试与轻量场景行为不变）；生产在 `AppContainer` 注入 `AiAnswerChecker(aiClient)`，校验逻辑与规则单测保持不变。
+- **守则**：在既有流水线里插入新的 AI 调用时，用可注入的校验器/钩子解耦，避免让所有既有按序编排的假客户端测试连锁失效；新增行为用独立单测覆盖。

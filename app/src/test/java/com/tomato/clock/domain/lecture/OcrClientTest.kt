@@ -145,7 +145,7 @@ class OcrClientTest {
         val body = Json.parseToJsonElement(recorded.body.readUtf8()).jsonObject
         assertEquals("gpt-4o-mini", body["model"]!!.jsonPrimitive.content)
         assertEquals(0, body["temperature"]!!.jsonPrimitive.int)
-        assertEquals(1200, body["max_tokens"]!!.jsonPrimitive.int)
+        assertEquals(2000, body["max_tokens"]!!.jsonPrimitive.int)
         val content = body["messages"]!!.jsonArray[0].jsonObject["content"]!!.jsonArray
         assertEquals("text", content[0].jsonObject["type"]!!.jsonPrimitive.content)
         val prompt = content[0].jsonObject["text"]!!.jsonPrimitive.content

@@ -47,8 +47,10 @@ android {
         // 0.4.46：讲题板书朗读改为云端 TTS 优先（Edge 微软云），首句合成完成后再开始板书；失败自动回退系统 TTS；下句预取并按音频时长节奏逐字板书
         // 0.4.47：AI JSON 稳定性（抽取→修复→校验→带错重试→降级日志）、备课上下文裁剪与纯文本降级、护眼灰度（本应用灰度 + 其他应用悬浮遮罩）
         // 0.4.48：数据看板新增「前台应用使用时长」区块（今天 / 本周 / 本月，按应用排行 + 占比条，支持使用情况访问授权引导）
-        versionCode = 448
-        versionName = "0.4.48"
+        // 0.4.49：修复护眼灰度遮罩导致其他应用无法正常操作（遮罩不透明度移到 LayoutParams.alpha、去掉 LAYOUT_NO_LIMITS、忽略自身遮罩窗口事件）
+        // 0.4.50：护眼灰度优先系统级真灰度（WRITE_SECURE_SETTINGS + Settings.Secure）；有 Termux 时一键自动完成无线调试配对与 pm grant，无 Termux 自动降级遮罩
+        versionCode = 450
+        versionName = "0.4.50"
     }
 
     buildTypes {

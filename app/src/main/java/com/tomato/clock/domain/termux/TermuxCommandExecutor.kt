@@ -40,7 +40,10 @@ open class TermuxCommandExecutor(private val context: Context) {
         false
     }
 
-    open suspend fun execute(command: String): ExecResult = withContext(Dispatchers.IO) {
+    open suspend fun execute(command: String): ExecResult = execute(command, TIMEOUT_MS)
+
+    /** 0.4.50：支持自定义超时（安装 adb / adb pair / pm grant 需要更长时间） */
+    open suspend fun execute(command: String, timeoutMs: Long): ExecResult = withContext(Dispatchers.IO) {
         if (command.isBlank()) {
             return@withContext ExecResult("rejected", "", 0, "命令为空")
         }
@@ -103,10 +106,10 @@ open class TermuxCommandExecutor(private val context: Context) {
                     "无法启动 Termux 服务：${e.message}"
                 )
             }
-            val bundle = withTimeoutOrNull(TIMEOUT_MS) { deferred.await() }
+            val bundle = withTimeoutOrNull(timeoutMs) { deferred.await() }
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             if (bundle == null) {
-                ExecResult("timeout", "", elapsed, "等待 Termux 执行结果超时（15s）")
+                ExecResult("timeout", "", elapsed, "等待 Termux 执行结果超时（${timeoutMs / 1000}s）")
             } else {
                 val stdout = bundle.getString("stdout").orEmpty()
                 val stderr = bundle.getString("stderr").orEmpty()

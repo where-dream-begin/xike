@@ -332,6 +332,11 @@ class AppContainer(private val context: Context) {
     val budgetNlParser: com.tomato.clock.domain.budget.BudgetNlParser by lazy {
         com.tomato.clock.domain.budget.BudgetNlParser(aiClient)
     }
+
+    /** 0.4.50：护眼系统级真灰度一键授权（Termux 自动配对 + pm grant；无 Termux 时调用方降级遮罩） */
+    val eyeCareSetupManager: com.tomato.clock.domain.eyecare.EyeCareSetupManager by lazy {
+        com.tomato.clock.domain.eyecare.EyeCareSetupManager(context, termuxCommandExecutor)
+    }
 }
 
 val Context.appContainer: AppContainer

@@ -7,5 +7,5 @@
     <string name="strict_guard_service_label">习刻 · 严格守护</string>
     <string name="accessibility_strict_desc">严格模式锁定期间，如果你切到桌面或其他应用，会立刻把你拉回习刻。只读取当前应用的包名，不读取任何界面文字。</string>
     <string name="eye_care_service_label">习刻 · 护眼灰度守护</string>
-    <string name="accessibility_eye_care_desc">护眼灰度模式开启时，读取当前前台应用的包名：离开习刻进入其他应用时显示护眼遮罩，回到习刻自动隐藏。不读取任何界面文字。</string>
+    <string name="accessibility_eye_care_desc">护眼灰度模式开启时，读取当前前台应用的包名：离开习刻进入其他应用时显示护眼遮罩，回到习刻自动隐藏。仅在用户主动点击「一键授权系统级真灰度」期间，读取系统开发者/无线调试页面的配对码与端口并自动点击对应入口；平时不读取任何界面文字。</string>
 </resources>

@@ -20,7 +20,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -82,6 +85,7 @@ import com.tomato.clock.ui.screens.whitelist.WhitelistScreen
 import com.tomato.clock.ui.screens.workspace.WorkspaceScreen
 import com.tomato.clock.ui.theme.TomatoTheme
 import com.tomato.clock.ui.theme.eyeCareGrayscale
+import com.tomato.clock.domain.eyecare.EyeCareSystemGray
 
 class MainActivity : ComponentActivity() {
 
@@ -110,6 +114,32 @@ private fun TomatoApp() {
     val strictUnlocked = StrictModeGate.isUnlocked(strictTodos, System.currentTimeMillis())
     val strictLocked = strictEnabled && !strictUnlocked
     val activity = context as? ComponentActivity
+
+    // 0.4.50：护眼灰度优先使用系统级真灰度（已通过 Termux 授权 WRITE_SECURE_SETTINGS 时）
+    var eyeCareResumeTick by remember { mutableStateOf(0) }
+    var systemGrayActive by remember { mutableStateOf(false) }
+    val eyeCareLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(eyeCareLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) eyeCareResumeTick++
+        }
+        eyeCareLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { eyeCareLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(strictSettings.eyeCareEnabled, eyeCareResumeTick) {
+        val ctx = context.applicationContext
+        if (strictSettings.eyeCareEnabled) {
+            if (EyeCareSystemGray.hasPermission(ctx)) {
+                if (!EyeCareSystemGray.isSystemGrayscaleOn(ctx)) {
+                    EyeCareSystemGray.setSystemGrayscale(ctx, true)
+                }
+            }
+        } else if (EyeCareSystemGray.hasPermission(ctx)) {
+            // 关闭护眼时恢复用户原本的色彩校正设置（若此前由本应用改过）
+            EyeCareSystemGray.setSystemGrayscale(ctx, false)
+        }
+        systemGrayActive = strictSettings.eyeCareEnabled && EyeCareSystemGray.isSystemGrayscaleOn(ctx)
+    }
 
     // 0.4.3：屏幕固定改为跟随 locked（而不是只看开关）。Activity 重建/锁屏解锁会丢固定，
     // 这里在每次进入锁定时重新固定，配合无障碍守护挡住桌面与其他应用。
@@ -291,7 +321,8 @@ private fun TomatoApp() {
     }
     Box(
         Modifier.fillMaxSize().eyeCareGrayscale(
-            enabled = strictSettings.eyeCareEnabled,
+            // 系统级真灰度已生效时不再叠加 Compose 灰度，避免二次压暗
+            enabled = strictSettings.eyeCareEnabled && !systemGrayActive,
             reduceContrast = strictSettings.eyeCareReduceContrast
         )
     ) {

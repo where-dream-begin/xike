@@ -1026,6 +1026,8 @@ easoningTokens；全量单测 515/515 通过。
 | E-194 | 2026-12-29 | 0.4.47 读题截断 | 已解决 | `LectureReadConfirmTest.truncatedOutputIsRejectedInsteadOfReturningHalfQuestion` 失败：修复器把被 max_tokens 截断的半截 JSON 补全括号后当完整题面接受 | `readWithVisionModel` 先判断 `finish_reason=length`，截断一律走加大上限重试/失败，绝不把修复结果当完整题 |
 | E-195 | 2026-12-29 | 0.4.47 schema 校验重试 | 已解决 | `missingNormalizedTextFailsNormalizeWithSpecificMessage` 仍断言 1 次请求，但新增 schema 失败带错误反馈重试后为 2 次 | 更新测试期望为 2 次（仍无 complete 回退），与新行为一致 |
 | E-196 | 2026-12-29 | 0.4.48 使用时长聚合 | 已解决 | `AndroidAppUsageProvider.buildList` 对 `Map.Entry` 序列用 `filter { pkg -> getLaunchIntentForPackage(pkg) }`，编译报参数类型不匹配（Entry vs String） | 改为解构 `.filter { (pkg, _) -> ... }` |
+| E-197 | 2026-12-29 | 0.4.49 灰度遮罩阻塞 | 已解决 | 护眼灰度开启后切到桌面/其他应用无法正常点击；logcat 提示 `system alert window ... FLAG_NOT_TOUCHABLE and LayoutParams.alpha = 1.00 > 0.80, setting alpha to 0.80`；且遮罩刚添加即被自身窗口事件移除 | 不透明度改由 `LayoutParams.alpha=0.24/0.34` 控制并补 `FLAG_NOT_TOUCH_MODAL`、去 `LAYOUT_NO_LIMITS`；遮罩 View 设 `IMPORTANT_FOR_ACCESSIBILITY_NO`；事件里按 className 区分自身 MainActivity 与遮罩窗口，仅 MainActivity 回前台才隐藏 |
+| E-198 | 2026-12-29 | 0.4.50 系统灰度权限无效 | 已解决 | `pm grant com.tomato.clock WRITE_SECURE_SETTINGS` 返回 0 但 `dumpsys package` 无该权限、启动后系统灰度仍为 0 | Manifest 漏声明 `WRITE_SECURE_SETTINGS`（需 `tools:ignore="ProtectedPermissions"`）；补声明后重新安装授权，启动即写入 `accessibility_display_daltonizer_enabled=1` |
 
 ## E-190：删除动画播放器后编译失败（已解决）
 - **现象**：删除 `LecturePlayer.kt`、`SceneCanvas.kt` 后 `compileDebugKotlin` 报 `LectureVisuals.kt:71/356/365 Unresolved reference 'easeOutCubic'`。
@@ -1064,3 +1066,19 @@ easoningTokens；全量单测 515/515 通过。
 - **现象**：compileDebugKotlin 报 `AndroidAppUsageProvider.kt:49:73 Argument type mismatch: actual type is 'Map.Entry<String, Long>', but 'String' was expected`。
 - **原因**：`durations.entries.asSequence()` 上先 filter 键值对后再 filter 应用启动入口时，lambda 参数仍是 `Map.Entry`，误写成单参数 `pkg`。
 - **解决**：改为解构写法 `.filter { (pkg, _) -> runCatching { pm.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false) }`，编译与看板相关单测通过。
+
+## E-197：护眼灰度全屏遮罩导致其他应用无法正常操作（已解决）
+- **现象**：开启护眼灰度模式后切到桌面，桌面和其他应用点击异常/无法正常操作；真机排查发现系统日志 `WindowManager: App com.tomato.clock has a system alert window (type = 2038) with FLAG_NOT_TOUCHABLE and LayoutParams.alpha = 1.00 > 0.80, setting alpha to 0.80 to let touches pass through`；随后遮罩窗口在约 100ms 内又被移除（`EXIT_FLOAT_WINDOW`）。
+- **原因**：
+  1. 遮罩用 `View.setBackgroundColor(半透明灰)`，但 `LayoutParams.alpha` 保持默认 1.0，Android 12+ / HyperOS 的「不可信触摸遮挡」规则会将其视为遮挡窗口，触摸放行不可靠；
+  2. 全屏窗口带 `FLAG_LAYOUT_NO_LIMITS`，易覆盖手势导航区域；
+  3. `onAccessibilityEvent` 只判断 `pkg == packageName` 就隐藏遮罩，但自己添加的遮罩窗口也会触发 `TYPE_WINDOW_STATE_CHANGED`（包名同为 com.tomato.clock），导致遮罩被自己立刻删除并抖动。
+- **解决**：`EyeCareAccessibilityService.overlayParams` 把不透明度移到 `LayoutParams.alpha`（0.24 / 降低对比度 0.34，均 < 0.8），背景改纯中性灰；补齐 `FLAG_NOT_TOUCH_MODAL`、去掉 `FLAG_LAYOUT_NO_LIMITS`；遮罩 View 设 `IMPORTANT_FOR_ACCESSIBILITY_NO`；事件处理中用 `event.className` 区分自身 Activity 与遮罩窗口，只有 MainActivity 回前台才隐藏遮罩。
+- **验证**：真机开启灰度后按 Home，遮罩窗口稳定存在且半透明灰显示；点击桌面图标可正常打开其他应用；回到习刻遮罩自动消失，logcat 无 `alpha > 0.80` 警告。
+- **守则**：全屏 `TYPE_APPLICATION_OVERLAY` 遮罩必须用 `LayoutParams.alpha < 0.8` + `FLAG_NOT_TOUCHABLE | FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL`，且自身遮罩窗口触发的无障碍窗口事件不能当作前台应用切换处理。
+
+## E-198：Manifest 漏声明 WRITE_SECURE_SETTINGS 导致 pm grant 无效（已解决）
+- **现象**：在真机执行 `adb shell pm grant com.tomato.clock android.permission.WRITE_SECURE_SETTINGS` 退出码 0，但 `dumpsys package com.tomato.clock` 找不到该权限；启动应用后 `Settings.Secure` 中的 `accessibility_display_daltonizer_enabled` 仍为 0。
+- **原因**：`AndroidManifest.xml` 只写了读写逻辑，没有声明 `<uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" tools:ignore="ProtectedPermissions" />`，未声明的权限无法被授予。
+- **解决**：在 Manifest 补充声明并重新安装，`pm grant` 后 `dumpsys package` 显示 `WRITE_SECURE_SETTINGS: granted=true`，启动应用后 `accessibility_display_daltonizer_enabled=1`、`accessibility_display_daltonizer=0`，且不再显示悬浮遮罩。
+- **守则**：任何需要 `pm grant` 的特殊权限都必须先在 Manifest 声明（即使授予入口在外部 Termux/PC）。

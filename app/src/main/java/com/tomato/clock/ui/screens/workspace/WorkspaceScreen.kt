@@ -770,6 +770,9 @@ internal fun WorkspaceDocDialog(doc: WorkspaceDocEntity, onDismiss: () -> Unit, 
                         }
                     } else {
                         Text(editTitle, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 22.sp, color = p.text)
+                        if (doc.kind == "reference" && doc.sourceName.isNotBlank()) {
+                            Text(doc.sourceName, fontSize = 11.sp, color = p.accent, modifier = Modifier.padding(top = 3.dp))
+                        }
                         Text("标签 · ${editTags.ifBlank { "无" }} · Markdown 可编辑", fontSize = 11.sp, color = p.muted, modifier = Modifier.padding(top = 4.dp, bottom = 5.dp))
                         saveNotice?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 4.dp)) }
                         saveError?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error) }

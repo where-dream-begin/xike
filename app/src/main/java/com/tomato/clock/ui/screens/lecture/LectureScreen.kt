@@ -75,6 +75,7 @@ import com.tomato.clock.data.datastore.AppSettings
 import com.tomato.clock.di.appContainer
 import com.tomato.clock.domain.lecture.CropBox
 import com.tomato.clock.domain.lecture.LectureActivity
+import com.tomato.clock.domain.lecture.LectureCheckpointStore
 import com.tomato.clock.domain.lecture.LectureLesson
 import com.tomato.clock.domain.lecture.QuestionAutoCropper
 import com.tomato.clock.domain.chat.ChatReplayCodec
@@ -126,7 +127,12 @@ fun LectureScreen(
     val context = LocalContext.current
     val container = context.applicationContext.appContainer
     val vm: LectureViewModel = viewModel {
-        LectureViewModel(container.lecturePipeline, inheritedSelection = { container.aiClient.currentModelSelection() })
+        LectureViewModel(
+            container.lecturePipeline,
+            inheritedSelection = { container.aiClient.currentModelSelection() },
+            // 0.4.66：断点落盘——进程被杀后恢复，已完成阶段不重复计费
+            checkpointStore = container.lectureCheckpointStore
+        )
     }
     val state by vm.state.collectAsState()
     val p = rememberGlassPalette()
@@ -282,9 +288,11 @@ fun LectureScreen(
             // 0.4.7：再听一次直接载入原教案快照，不重新跑 AI 流水线，也不重复写回摘要
             writtenLessonAt = replayLesson.createdAt
             vm.loadReplayLesson(replayLesson)
-        } else if (autoStart && initialQuestion.isNotBlank() && vm.state.value.phase == LecturePhase.INPUT) {
+        } else if (initialQuestion.isNotBlank()) {
+            // 0.4.70：带入了新题（如待办对话 AI 调用讲题）——先丢弃磁盘恢复的旧课断点，
+            // 否则旧 READY 状态会让新题既不开讲、界面还显示上一道旧题
             textInput = initialQuestion
-            vm.run(initialQuestion, null, initialSubject, conversationContext)
+            vm.startNewQuestion(initialQuestion, initialSubject, conversationContext, auto = autoStart)
         }
     }
 
@@ -470,9 +478,20 @@ private fun decodeSampled(bytes: ByteArray): Bitmap? {
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
     var sample = 1
     val longSide = maxOf(bounds.outWidth, bounds.outHeight)
-    while (longSide / (sample * 2) >= 1600) sample *= 2
-    val options = BitmapFactory.Options().apply { inSampleSize = sample }
-    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    // 0.4.65：解码上限从 ~3200px 收紧到 ~2048px（48MP 原图此前峰值内存 60-70MB，低端机会 OOM）
+    while (longSide / (sample * 2) >= 1024) sample *= 2
+    // 0.4.65：解码 OOM 时逐级加倍 inSampleSize 重试，不再把大图 OOM 吞成「图片读取失败」
+    var attempt = sample
+    while (true) {
+        val options = BitmapFactory.Options().apply { inSampleSize = attempt }
+        try {
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        } catch (_: OutOfMemoryError) {
+            if (longSide / (attempt * 2) < 64) return null
+            attempt *= 2
+            runCatching { System.gc() }
+        }
+    }
 }
 
 /** 0.4.17：相机 / 相册图片可能有 EXIF 旋转，读题前先摆正（否则题图是横的，识别率骤降）。 */
@@ -1120,6 +1139,8 @@ private fun LectureResultPage(
             continuationError = state.continuationError,
             onResume = onRetry,
             onAskStep = openAsk,
+            // 0.4.69：随堂练习（关键知识点讲完自动推送）复用备课生成的随堂小测
+            quickChecks = state.quickChecks,
             onOpenTeachBack = {
                 onOpenTeachBack()
                 teachBackOpen = true

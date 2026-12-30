@@ -266,6 +266,7 @@ class ContextAssembler(
         "summary" -> "完成总结 MD"
         "photo" -> "照片笔记"
         "upload" -> "资料"
+        "reference" -> "引用资料"
         else -> kind.ifBlank { "资料" }
     }
 
@@ -427,8 +428,44 @@ class ContextAssembler(
             .joinToString(" / ") { (if (it.role == 0) "问:" else "答:") + oneLine(it.content, 60) }
 
     /** 0.4.4 AI 讲题只是原 AI 对话的另一个视图：把同一 scope 的近期对话与当前空间事实带进讲题。 */
-    suspend fun lectureConversationFacts(scopeType: Int, scopeId: Long, subjectName: String): String =
-        conversationViewFacts(scopeType, scopeId, subjectName, "讲题")
+    suspend fun lectureConversationFacts(scopeType: Int, scopeId: Long, subjectName: String): String {
+        val base = conversationViewFacts(scopeType, scopeId, subjectName, "讲题")
+        val learner = runCatching { lectureLearnerBrief() }.getOrDefault("")
+        // 0.4.70：学情块放最前，避免被后续 2500 字裁剪掉——讲题策略要据此动态调整
+        return listOf(learner, base).filter { it.isNotBlank() }.joinToString("\n\n")
+    }
+
+    /**
+     * 0.4.70：AI 讲题学情输入——「用户建模数据」（专注/待办/目标/偏难偏易/记忆正确率/薄弱知识点）
+     * + 「当日学习表现状态」（今日专注段数/分钟、今日完成待办数、今日状态判断与讲题节奏建议）。
+     * 讲题流水线会把这段注进 prompt，让讲师按学情动态调整节奏与细度。
+     */
+    suspend fun lectureLearnerBrief(now: Long = System.currentTimeMillis()): String {
+        val dayStart = startOfDay(now)
+        val dayEnd = dayStart + DAY_MS
+        val sb = StringBuilder("【学生学情与今日状态】")
+        val state = runCatching { userStateExtra() }.getOrDefault("")
+        if (state.isNotBlank()) sb.append("\n- 建模数据（实时画像）：").append(state.take(800))
+        val sessions = runCatching { pomodoroRepository.observeSessionsInRange(dayStart, dayEnd).first() }.getOrDefault(emptyList())
+        val doneSessions = sessions.filter { it.completed }
+        val focusMinutes = doneSessions.sumOf { ((it.endedAt ?: it.startedAt) - it.startedAt) / 60_000 }.toInt()
+        sb.append("\n- 今日专注：").append(doneSessions.size).append(" 段，共 ").append(focusMinutes).append(" 分钟")
+        val doneTodos = runCatching {
+            todoRepository.observeTodos().first().count { it.completedAt != null && it.completedAt!! in dayStart until dayEnd }
+        }.getOrDefault(0)
+        val openTodos = runCatching {
+            todoRepository.observeTodos().first().count { it.completedAt == null }
+        }.getOrDefault(0)
+        sb.append("\n- 今日完成待办：").append(doneTodos).append(" 条；当前未完成待办 ").append(openTodos).append(" 条")
+        val rhythm = when {
+            doneSessions.isEmpty() -> "今日尚未开始专注（可能刚开始学或精力还没进入状态）：放慢节奏，每步只做一个小动作，每句 10–22 字，多铺垫、多给过渡句，先建立信心。"
+            focusMinutes < 15 -> "今日专注还不多，可能注意力有限：把步骤拆得更细，句子更短（10–22 字），关键处重复强调，避免一次塞太多信息。"
+            focusMinutes < 60 -> "今日已有一段专注，状态尚可：保持正常节奏，重点步骤放慢讲清依据。"
+            else -> "今日专注充足、状态在线：可适度精炼，但依然禁止跳步、禁止开场剧透完整过程。"
+        }
+        sb.append("\n- 今日状态判断与讲题策略建议：").append(rhythm)
+        return sb.toString()
+    }
 
     /**
      * 0.4.6 播客也是原 AI 对话的另一个视图：带入同一 scope 的近期对话、当前空间事实，

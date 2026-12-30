@@ -225,11 +225,17 @@ class TodoRepositoryImpl(
         val entity = dao.getById(id) ?: return
         val groupId = entity.cycleGroupId
         if (groupId == null || entity.cycleTotal <= 1) {
-            dao.deleteById(id)
+            // 0.4.68（E-232）：随待办一起清理其 todospace 文档（含引用副本，summary 总结保留全局可查）
+            val write: suspend () -> Unit = {
+                dao.deleteById(id)
+                database?.workspaceDao()?.deleteSourcesForTodo(id)
+            }
+            if (database != null) database.withTransaction { write() } else write()
             return
         }
         val write: suspend () -> Unit = {
             dao.deleteById(id)
+            database?.workspaceDao()?.deleteSourcesForTodo(id)
             val remaining = dao.getByCycleGroupId(groupId)
             val now = System.currentTimeMillis()
             when {
@@ -259,7 +265,12 @@ class TodoRepositoryImpl(
     }
 
     override suspend fun removeCycle(groupId: Long) {
-        val write: suspend () -> Unit = { dao.deleteByCycleGroupId(groupId) }
+        // 0.4.68（E-232）：整组删除同样级联清理每轮待办的 todospace 文档
+        val write: suspend () -> Unit = {
+            val ids = dao.getByCycleGroupId(groupId).map { it.id }
+            dao.deleteByCycleGroupId(groupId)
+            ids.forEach { database?.workspaceDao()?.deleteSourcesForTodo(it) }
+        }
         if (database != null) database.withTransaction { write() } else write()
     }
 

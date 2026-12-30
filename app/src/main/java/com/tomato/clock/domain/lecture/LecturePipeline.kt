@@ -68,6 +68,20 @@ class LecturePipeline(
     private val prepareTimeoutMs = 240_000L
     /** 0.4.17：联网检索总超时——搜索服务挂住时不能拖住整个讲题流程 */
     private val retrievalTimeoutMs = 15_000L
+    /** 0.4.65：单次讲题的模型调用预算——流式回退 × 纯文本回退 × 反馈重试 × 外层尝试是相乘关系，
+     *  模型系统性输出坏 JSON 时最坏 20+ 次全量重生成；超预算直接熔断，不再继续烧 token。 */
+    private val modelCallBudget = 20
+    private var runCallCount = 0
+
+    /** 模型调用前检查预算；超限返回熔断提示。每次讲题（run/readQuestionOnly）开始时清零。 */
+    private fun budgetGuard(prefix: String): String? =
+        if (runCallCount >= modelCallBudget) {
+            prefix + "：本次讲题模型调用已达上限（防重试风暴熔断），请稍后重试，或换一个输出更稳定的模型"
+        } else null
+
+    private fun countCall() {
+        runCallCount++
+    }
 
     /**
      * 0.4.17：等待慢操作（AI / 检索 / OCR）期间按节拍发 [LectureEvent.Progress]。
@@ -123,6 +137,8 @@ class LecturePipeline(
     suspend fun run(input: LectureInput, onEvent: (LectureEvent) -> Unit = {}): LectureResult {
         var stage = LectureStage.READ
         val cp = input.checkpoint ?: LectureCheckpoint()
+        // 0.4.65：每次讲题重置模型调用预算（防重试风暴熔断）
+        runCallCount = 0
         // 每次 run 使用独立的局部快照，不同讲题页并发时也不会互相串模型。
         val inherited = runCatching { readModel() }.getOrNull()
             ?: input.inheritedModel
@@ -677,6 +693,9 @@ class LecturePipeline(
                     if (parsedOutline.size < 3) {
                         val msg = if (outlineError.isNotBlank()) outlineError else "备课失败：教案步骤不足"
                         activity(LectureStage.PREPARE, "备课失败", msg.take(160), failed = true)
+                        // 0.4.65：提前失败时取消后台复算，避免「从断点继续」重试时重复调用校验模型
+                        runCatching { verifyJob?.cancel() }
+                        verifyJob = null
                         return fail(stage, msg, onEvent)
                     }
                     outline = parsedOutline
@@ -754,7 +773,10 @@ class LecturePipeline(
                     }) {
                         is JsonOutcome.Ok -> {
                             rememberOutcomeError("stepOne", r, model = modelLabel)
+                            // 0.4.65：模型越权多写步骤时，只保留标题与大纲对应项一致的额外步骤，
+                            // 避免后续续写严格按大纲 remainingTitles 出题造成相邻步骤重复/跳步
                             val parsed = parseSteps(r.obj.array("steps")).take(3)
+                                .filterIndexed { i, s -> i == 0 || s.title.trim() == outline.getOrNull(i)?.title?.trim() }
                             val issues = LectureJsonSchemas.validateSingleStep(r.obj)
                             if (parsed.isEmpty() || issues.isNotEmpty()) {
                                 stepFeedbackRaw = r.raw.ifBlank { r.obj.toString() }
@@ -789,6 +811,9 @@ class LecturePipeline(
                 if (plan == null || firstSteps.isEmpty()) {
                     val msg = if (stepError.isNotBlank()) stepError else "备课失败：教案步骤不足"
                     activity(LectureStage.PREPARE, "备课失败", msg.take(160), failed = true)
+                    // 0.4.65：提前失败时取消后台复算，避免重试时重复调用校验模型
+                    runCatching { verifyJob?.cancel() }
+                    verifyJob = null
                     return fail(stage, msg, onEvent)
                 }
                 val partial = LectureLesson(
@@ -925,6 +950,9 @@ class LecturePipeline(
                         "已写完 ${activeLesson.steps.size} 步；下一段分镜没有返回有效步骤，可重试从断点继续"
                     }
                     activity(LectureStage.PREPARE, "续写未完成，可从断点继续", msg.take(160), failed = true)
+                    // 0.4.65：提前失败时取消后台复算，避免重试时重复调用校验模型
+                    runCatching { verifyJob?.cancel() }
+                    verifyJob = null
                     return fail(stage, msg, onEvent)
                 }
                 activity(
@@ -1101,6 +1129,7 @@ class LecturePipeline(
         input: LectureInput,
         onEvent: (LectureEvent) -> Unit = {}
     ): LectureReadOutcome {
+        runCallCount = 0
         val startedAt = now()
         val inherited = runCatching { readModel() }.getOrNull()
             ?: input.inheritedModel
@@ -1329,6 +1358,8 @@ class LecturePipeline(
         skipJsonMode: Boolean = false
     ): JsonOutcome {
         val timeoutMessage = prefix + "：AI 响应超时（" + (timeoutMs / 1000) + " 秒），请重试或换一个更快的模型"
+        // 0.4.65：调用预算熔断——模型系统性输出坏 JSON 时不再无限叠加重试
+        budgetGuard(prefix)?.let { return JsonOutcome.Err(it, "", "") }
         // 讲题固定继承原对话模型：每个阶段都带同一个局部快照，和之后全局模型选择无关。
         val base = if (model != null) request.copy(modelSelection = model) else request
         val bound = if (extraMessages.isEmpty()) base else base.copy(
@@ -1370,6 +1401,7 @@ class LecturePipeline(
 
         // 1) JSON Mode 主路径（流式回退且已有输出时跳过）
         val first: AiResult<JsonObject>? = if (skipJsonMode) null else try {
+            countCall()
             withDeadline(timeoutMs) { aiClient.completeJsonObject(bound) }
         } catch (_: TimeoutCancellationException) {
             return JsonOutcome.Err(timeoutMessage)
@@ -1383,7 +1415,9 @@ class LecturePipeline(
         }
 
         // 2) 纯文本回退：部分中转/推理模型不支持 json_object
+        budgetGuard(prefix)?.let { return JsonOutcome.Err(it, lastRaw, lastKind) }
         val retry = try {
+            countCall()
             withDeadline(timeoutMs) { aiClient.complete(bound.copy(jsonMode = false)) }
         } catch (_: TimeoutCancellationException) {
             return JsonOutcome.Err(timeoutMessage)
@@ -1425,6 +1459,7 @@ class LecturePipeline(
                 temperature = (bound.temperature - 0.2).coerceAtLeast(0.0)
             )
             val fixed = try {
+                countCall()
                 withDeadline(timeoutMs) { aiClient.complete(fixRequest) }
             } catch (_: TimeoutCancellationException) {
                 return JsonOutcome.Err(timeoutMessage)
@@ -1478,6 +1513,8 @@ class LecturePipeline(
         onEvent: (LectureEvent) -> Unit
     ): JsonOutcome {
         val timeoutMessage = prefix + "：AI 响应超时（" + (timeoutMs / 1000) + " 秒），请重试或换一个更快的模型"
+        // 0.4.65：调用预算熔断
+        budgetGuard(prefix)?.let { return JsonOutcome.Err(it, "", "") }
         val bound = if (model != null) request.copy(modelSelection = model) else request
         val modelLabel = model?.model?.takeIf { it.isNotBlank() }
             ?: runCatching { aiClient.currentModelName() }.getOrDefault("").ifBlank { "自动" }
@@ -1486,7 +1523,14 @@ class LecturePipeline(
         fun emitPreview(force: Boolean) {
             val text = raw.toString()
             if (text.isBlank()) return
-            if (!force && text.length - lastEmitted < 36) return
+            // 0.4.65：半截 JSON 解析成本随全文长度线性增长，阈值同步放大，
+            // 把整段流式解析从 O(n²) 压回 O(n)，长输出流式期间主线程不再掉帧
+            val minDelta = when {
+                text.length > 3000 -> 500
+                text.length > 1200 -> 200
+                else -> 36
+            }
+            if (!force && text.length - lastEmitted < minDelta) return
             lastEmitted = text.length
             val preview = LectureStreamPreview.parse(stage, text)
             onEvent(
@@ -1504,6 +1548,7 @@ class LecturePipeline(
         var thrown: Throwable? = null
         var contentDeltas = 0
         val streamStart = System.currentTimeMillis()
+        countCall()
         val result: AiResult<ChatResponse>? = try {
             withDeadline(timeoutMs) {
                 coroutineScope {
@@ -1710,7 +1755,7 @@ class LecturePipeline(
         appendLine("""{"title":"微课标题","outline":[{"title":"步骤标题","seconds":20,"keyPoint":"这一步要讲清的一句话要点"}]}""")
     }
 
-    private fun preparePrompt(
+    internal fun preparePrompt(
         problem: LectureProblem,
         sources: List<LectureSource>,
         conversationContext: String = "",
@@ -1761,7 +1806,10 @@ class LecturePipeline(
             appendLine("1. 先读题、标条件：带着学生圈出已知、所求与隐含条件（如定义域、闭区间），说明这些条件为什么重要。")
             appendLine("2. 启发式拆解：先问「这道题在考什么」「看到什么特征就想到什么」，用设问、类比、反例引发思考，让每一步都讲清「为什么」。")
             appendLine("3. 搭知识桥梁：把当前题与已学概念、公式、方法连接起来（如配方法、对称轴、单调性），说清楚适用条件。")
-            appendLine("4. 分步推理：不要跳步，关键计算与变形要完整，每一步交代依据，并回扣上一步，形成推理链。")
+            appendLine("4. 分步推理：不要跳步，关键计算与变形要完整，每一步交代依据，形成推理链。每一步 narration 的第一句必须先自然承接上一步的结论（如「刚才我们得到了……，接下来……」），再展开新内容；步与步之间要有过渡句，不允许话题突兀跳转。")
+            appendLine("4.1 【禁止一上来就展示完整解题过程】第 1 步只读题、标条件、给思考方向，第 2 步只定思路，不要在第 1 步把完整推导、最终答案或整份解答一次性倒出来；后续步骤每步只推进一个关键动作，结论/答案放到收束步骤再揭晓。")
+            appendLine("4.2 【得分关键步骤一个都不能少】所有采分点（列式、定理/公式依据、关键变形、定义域/取值检验、作答结论）都必须在 steps 与 cues 中完整出现，不得跳过；非核心计算（如基础求导、移项、通分、代入化简）可以写成一行动作说明简化，但仍必须完整呈现结果，禁止凭空跳到下一步结果。")
+            appendLine("4.3 【文字稿与板书逐行同步】每步 cues 的每一句 say 都必须配一条 cue.board（像老师边说边写：先说先写、后说后写）；板书内容严格按 speaking 顺序逐行出现，不提前剧透后面句子的式子，也不出现 say 里没提到的结论。")
             appendLine("5. 点出易错点：明确提醒最常见的错误（如漏看定义域、混淆顶点与端点、忘记比较端点），并说明如何规避。")
             appendLine("6. 最后收束：回到题目本身给出清晰结论，并提炼可迁移的方法或套路。")
             appendLine("7. 共 5–8 个教学步骤，顺序为：读题 → 拆解/搭桥 → 分步推理（可多步）→ 易错点 → 总结。")
@@ -1781,9 +1829,12 @@ class LecturePipeline(
             appendLine("""     作垂线 {"op":"perpendicular","id":"h","through":"A","of":["B","C"]}；求交点 {"op":"intersect","id":"F","line":"l1","of":["D","E"]}；垂足 {"op":"foot","id":"H","from":"A","line":"BC"}；""")
             appendLine("""     连线 {"op":"segment","id":"AF","from":"A","to":"F","style":"dashed"}；填充面 {"op":"polygon","id":"f2","ids":["A","B","C"]}；角标记 {"op":"angle","id":"a1","vertex":"B","of":["A","C"],"label":"90°"}。""")
             appendLine("   - focus 写这一句要重点强调的对象 id（点、线、面、角），这一句念到就亮起来；没有就留空数组。")
+            appendLine("   - 可给每句一个 board：与 say 对应的短板书（10–20 字，如关键式子、结论短语，可含 $ 行内公式）。短板书是这句话上黑板的内容，say 是朗读稿；两者含义一一对应。没有就留空字符串。")
+            appendLine("   - 【文字稿与板书严格对应】say 里只要出现具体板书动作，board 必须同步写出对应内容，不得只说只写：① say 说「列个小表格 / 画个表 / 整理成表格 / 列表对比」时，board 必须给出 Markdown 表格（用 | 列名 | 列名 | 表头、| --- | --- | 分隔、| 数据 | 数据 | 数据行，整张表写在同一句 board 里，用 \\n 换行），表头与数据行必须和 say 念到的内容一致；② say 说「设…… / 记…… / 两边同时…… / 代入……」时 board 必须写出对应的式子；③ say 说「标出 / 圈出 / 填上」时 board 必须出现对应文字或数值；④ board 里不得出现 say 没有提到的结论或公式。")
             appendLine("   - marks：这一句念到时老师同步用铅笔在黑板/题干上做的批注（0–2 条，只标重点句，全课轮换不同样式）。格式：")
             appendLine("""     {"style":"wavy","text":"要标注的原文片段","note":"关键条件","target":"problem"}""")
-            appendLine("     * style 从 wavy（波浪线）/ box（框出）/ circle（圈出）/ highlight（荧光笔）/ underline（下划线）/ double（双下划线）中轮换使用，增强手写课堂感，不要全课只用一种。")
+            appendLine("""     {"style":"arrow","text":"起点原文片段","to":"终点原文片段","note":"对应关系","target":"problem"}""")
+            appendLine("     * style 从 wavy（波浪线）/ box（框出）/ circle（圈出）/ highlight（荧光笔）/ underline（下划线）/ double（双下划线）/ line（连线）/ arrow（箭头）中轮换使用，增强手写课堂感，不要全课只用一种；line/arrow 用于把两个相关条件或式子连起来，必须填 to（同一目标文本里的另一段原文），说明指向关系。")
             appendLine("     * target=\"problem\"：在【规范题干】原文里原样复制要圈画的连续片段（如 \"x→0\" 或 \"x \\\\to 0\"、\"定义域\"、\"最大值\"），比如念到「圈出关键条件 x 趋于 0」时就把题干里的 x→0 圈出来；target=\"line\"：text 必须是本句 say 中连续出现的短语；target=\"formula\"：text 必须是本步 formula 中的一段；target=\"board\"：text 在本步 board 中。")
             appendLine("     * note 是短旁批（如「关键条件」「易错」「核心公式」，不超过 6 字），可留空；第一步（读题）至少给 1 个 target=\"problem\" 的批注，把关键条件直接标在题干上。")
             appendLine("   - 一步给 3–6 句 cues，各句 say 连起来要覆盖该步 narration 的完整内容，顺序一致。")
@@ -1805,6 +1856,7 @@ class LecturePipeline(
             appendLine("21. variant：讲完后的同类变式题，只改数字或换一个问法，难度与原题相当；给 question（完整题目）、answer（最终答案）、hint（一句话思路提示，不直接给答案）、explanation（简要解析）。")
             appendLine("22. warmups：正式讲解前的「先想一想」启发式提问，给 1–2 道（优先 2 道），不要直接泄露答案或完整推导。每题：question 引导性问题（如「2x 表示什么？」「怎样抵消左边的 3？」）、options 3–4 个选项、answerIndex 正确答案下标（从 0 开始）、hint 一句话思考方向、reference 一句话参考思路。没有把握可给空数组。")
             appendLine("23. teachBack：课后「换我来讲」脚手架。startLine 是 AI 写给学生的初始步骤（如「2x = 8」），steps 是学生需要自己补全的 3–5 个关键步骤（每项一句话要点，如「两边同时减 3」「两边同时除以 2」「代入检验」），closing 是最终结论。")
+            appendLine("24. 【讲题策略·按学生学情动态调整】上文【学生学情与今日状态】给出了建模数据与今日表现时，必须据此调整：① 若基础较弱 / 正确率偏低 / 近期偏难 / 今日专注时长很少或精力不足：步骤拆得更细（每步只做一个小动作）、每句 say 控制在 10–22 字、多给铺垫与过渡句、关键步骤放慢并重复强调；② 若状态良好 / 基础扎实：可适当精炼，每句 say 15–30 字，但同样禁止跳步与剧透；③ 无论学情如何，都不得一开始就给出完整解题过程，必须循序渐进。")
             appendLine()
             appendLine("【输出格式｜硬性约束】只输出一个合法 JSON 对象；禁止输出任何解释文字、思考过程或 Markdown 代码围栏（```）；禁止调用任何工具；字段名必须与下方示例完全一致：")
             appendLine("""{"title":"微课标题","scene":{"dim":2,"points":[],"lines":[]},"outline":[{"title":"步骤标题","seconds":20}],"steps":[{"title":"...","narration":"...","board":"...","formula":"...","estimatedSeconds":20,"keyPoint":"...","cues":[{"say":"...","ops":[],"focus":[]}],"params":[],"visual":{"type":"none"}}],"quickChecks":[{"question":"...","options":["A","B","C","D"],"answerIndex":0,"explanation":"..."}],"variant":{"question":"...","answer":"...","hint":"...","explanation":"..."},"warmups":[{"question":"...","options":["A","B","C"],"answerIndex":0,"hint":"...","reference":"..."}],"teachBack":{"startLine":"2x = 8","steps":["两边同时减 3","两边同时除以 2","代入检验"],"closing":"x = 4"}}""")
@@ -1815,7 +1867,7 @@ class LecturePipeline(
      * 0.4.9 续写分镜：首段已在播放，这一次只写接下来的 1–3 步，不重写整份教案。
      * 提供已写步骤摘要与基础 scene，保证后续 cues 引用既有对象、推理衔接不断。
      */
-    private fun continuationPrompt(
+    internal fun continuationPrompt(
         problem: LectureProblem,
         lesson: LectureLesson,
         conversationContext: String,
@@ -1838,7 +1890,9 @@ class LecturePipeline(
             lesson.outline.forEachIndexed { i, item -> appendLine((i + 1).toString() + ". " + item.title + "（约 " + item.seconds + " 秒）") }
             appendLine("【只读：已写步骤摘要，禁止重复或改写】")
             lesson.steps.forEachIndexed { i, step ->
-                appendLine((i + 1).toString() + ". " + step.title + "：" + step.narration.replace(Regex("\\s+"), " ").take(160))
+                // 0.4.69：最后一步给完整 narration，让续写第一句能准确承接它的结论
+                val narr = step.narration.replace(Regex("\\s+"), " ")
+                appendLine((i + 1).toString() + ". " + step.title + "：" + narr.take(if (i == lesson.steps.lastIndex) 400 else 160))
             }
             appendLine("【基础 scene（全课共用，不要在本次重定义）】")
             appendLine(Json.encodeToString(LectureScene.serializer(), lesson.scene).take(5000))
@@ -1848,11 +1902,16 @@ class LecturePipeline(
             appendLine("【本次只写这 " + batch.size + " 步，顺序与标题必须一致】")
             batch.forEachIndexed { i, title -> appendLine((from + i).toString() + ". " + title) }
             appendLine("【续写要求】")
-            appendLine("1. 承接上一步，只讲本次列出的新内容；不要重讲、不要提前讲后面的步骤。")
+            val lastTitle = lesson.steps.lastOrNull()?.title.orEmpty()
+            appendLine("1. 承接上一步：第 " + from + " 步 narration 的第一句要先自然承接上面最后一步（第 " + lesson.steps.size + " 步「" + lastTitle + "」）的结论或留下的悬念，再展开新内容；只讲本次列出的新内容，不要重讲、不要跳过大纲步骤、不要提前讲后面的步骤。语气、称呼与已写步骤保持一致，步与步之间要有过渡句。")
             appendLine("2. 每步都要有 title、narration、board、formula、estimatedSeconds、keyPoint、visual；每步 cues 3–6 句，或给足以自动切句的完整 narration。")
             appendLine("3. narration 用自然口语中文，不出现 Markdown/LaTeX；公式用中文读法。board 可用 Markdown 和 $ 行内公式。")
             appendLine("4. cues 的 ops 只能引用原 scene 已有的 id 或前文已经构造出的 id，不能重定义坐标；focus 用同一对象 id。沿用上一段教学语气。")
-            appendLine("4.1 cues 每句可带 marks 手写批注（0–2 条，只标重点）：[{\"style\":\"wavy|box|circle|highlight|underline|double\",\"text\":\"原文片段\",\"note\":\"关键条件\",\"target\":\"problem|line|formula|board\"}]；target=problem 时 text 必须原样复制自【规范题干】，target=line 时必须是本句 say 的连续子串，样式轮换使用。")
+            appendLine("4.1 cues 每句可带 marks 手写批注（0–2 条，只标重点）：[{\"style\":\"wavy|box|circle|highlight|underline|double|line|arrow\",\"text\":\"原文片段\",\"to\":\"连线/箭头终点原文片段\",\"note\":\"关键条件\",\"target\":\"problem|line|formula|board\"}]；target=problem 时 text 必须原样复制自【规范题干】，target=line 时必须是本句 say 的连续子串；line/arrow 必须给 to；样式轮换使用。")
+            appendLine("4.2 每句可给 board：与 say 对应的短板书（10–20 字，可含 $ 行内公式），只上黑板；say 是朗读稿，两者含义一一对应，必须逐句同步（先说先写、不提前剧透）。没有就留空字符串。")
+            appendLine("4.2.1 say 说「列个小表格 / 画个表 / 整理成表格 / 列表对比」时，board 必须同步给出 Markdown 表格（| 列名 | 列名 | + | --- | --- | + 数据行，整表写在同一条 board 中，用 \\n 换行），表头与数据必须与 say 一致。")
+            appendLine("4.2.2 得分关键步骤不得跳过；非核心计算（基础求导、移项、通分、代入化简）可简化为一行说明，但结果必须完整写出，不能凭空跳到下一步；后续步骤同样不得一上来就给出完整过程或最终答案。")
+            appendLine("4.2.3 讲题策略按学生学情动态调整：上文【学生学情与今日状态】显示基础薄弱/正确率偏低/今日专注很少时，步骤更细、句子更短（10–22 字）、多过渡；状态好时可精炼但依旧不跳步。")
             appendLine("5. 最后一步必须是收束/总结；若本次包含大纲最后一步，要明确回到题目给出结论并提炼方法。")
             appendLine("6. 【硬性约束】只返回一个合法 JSON 对象；禁止围栏（```）、禁止解释文字、禁止调用工具；字段名与下方示例一致。格式：")
             appendLine("""{"steps":[{"title":"","narration":"","board":"","formula":"","estimatedSeconds":20,"keyPoint":"","cues":[{"say":"","ops":[],"focus":[],"marks":[]}],"params":[],"visual":{"type":"none"}}]}""")

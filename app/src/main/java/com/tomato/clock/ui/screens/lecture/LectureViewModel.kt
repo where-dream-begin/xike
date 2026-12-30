@@ -14,6 +14,7 @@ import com.tomato.clock.domain.lecture.LectureTeachBackRules
 import com.tomato.clock.domain.lecture.LectureWarmupRules
 import com.tomato.clock.domain.lecture.LectureVerifyStatus
 import com.tomato.clock.domain.lecture.LectureCheckpoint
+import com.tomato.clock.domain.lecture.LectureCheckpointStore
 import com.tomato.clock.domain.lecture.LectureDemo
 import com.tomato.clock.domain.lecture.LectureEvent
 import com.tomato.clock.domain.lecture.LectureFallback
@@ -141,7 +142,9 @@ class LectureViewModel(
     private val pipeline: LecturePipeline,
     private val now: () -> Long = { System.currentTimeMillis() },
     /** 打开讲题时原对话实际手选的模型快照；null = auto */
-    private val inheritedSelection: () -> AiModelSelection? = { null }
+    private val inheritedSelection: () -> AiModelSelection? = { null },
+    /** 0.4.66：断点落盘——进程被杀后恢复检查点，已完成阶段不重复计费；null 时不启用 */
+    private val checkpointStore: LectureCheckpointStore? = null
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(LectureUiState())
@@ -154,6 +157,67 @@ class LectureViewModel(
     /** 同一次讲解的断点；重试复用，重新出题/换道题才换新。 */
     private var checkpoint: LectureCheckpoint = LectureCheckpoint()
     private var runModel: AiModelSelection? = null
+
+    /** 0.4.66：当前检查点是否来自磁盘恢复（进程被杀前未讲完/未播完的课）——此后的 run 复用断点而不是新建 */
+    private var checkpointRestored = false
+
+    init {
+        restoreCheckpoint()
+    }
+
+    /**
+     * 0.4.66：进程被杀 / 页面回收后从磁盘恢复断点。
+     * - 整课已生成完 → 直接恢复到授课页（可回看，不重新计费）；
+     * - 只完成部分阶段 → 恢复输入题面，再次「开始讲题」时 pipeline 从断点继续（已完成的阶段不重跑）。
+     */
+    private fun restoreCheckpoint() {
+        val saved = checkpointStore?.load() ?: return
+        val cp = saved.checkpoint
+        if (cp.lesson != null) {
+            checkpoint = cp
+            checkpointRestored = true
+            val lesson = cp.lesson!!
+            _state.value = LectureUiState(
+                phase = LecturePhase.READY,
+                lesson = lesson,
+                problem = lesson.problem,
+                originalText = lesson.originalText,
+                sources = lesson.sources,
+                retrievalNote = lesson.retrievalNote,
+                outline = lesson.outline,
+                activeStage = LectureStage.TEACH,
+                stages = mapOf(LectureStage.TEACH to LectureStageStatus.RUNNING),
+                generationComplete = true,
+                generatedSteps = lesson.steps.size,
+                plannedSteps = maxOf(lesson.outline.size, lesson.steps.size),
+                resumeLabel = cp.resumeLabel
+            )
+        } else if (cp.readDone || cp.normalizeDone || cp.retrieveDone || cp.outlineDone) {
+            checkpoint = cp
+            checkpointRestored = true
+            _state.value = LectureUiState(
+                originalText = saved.originalText,
+                lastText = saved.originalText,
+                lastSubject = saved.subjectHint,
+                lastImage = saved.imageBase64Jpeg
+            )
+        } else {
+            checkpointStore?.clear()
+        }
+    }
+
+    /** 0.4.66：把当前检查点快照异步落盘（阶段完成事件与讲题结束时调用）。 */
+    private fun persistCheckpoint() {
+        val store = checkpointStore ?: return
+        val cp = checkpoint.copy()
+        val s = _state.value
+        val text = s.originalText.ifBlank { cp.raw }
+        val subject = s.lastSubject
+        val image = s.lastImage
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            store.save(cp, text, subject, image)
+        }
+    }
 
     /** 0.4.17：各阶段真实开始时间，用于计算阶段耗时 */
     private val stageStartedAt = mutableMapOf<LectureStage, Long>()
@@ -186,8 +250,15 @@ class LectureViewModel(
         val cleanText = text.trim()
         val image = imageBase64Jpeg?.takeIf { it.isNotBlank() }
         if (cleanText.isEmpty() && image == null) return
+        // 0.4.65：重入守卫——已经在跑（读题/讲题）时忽略本次调用，
+        // 防止快速双击并发两条流水线、重复调用模型（第二次只是取消第一次，请求已发出照常计费）
+        if (_state.value.phase == LecturePhase.RUNNING) return
         // 新题：检查点和模型归属都重新开始；之后同一道题的失败重试/缺段续写沿用。
-        checkpoint = LectureCheckpoint()
+        // 0.4.66：若检查点来自磁盘恢复（进程被杀前的同一道题），复用断点继续，已完成阶段不重跑。
+        if (!checkpointRestored) checkpoint = LectureCheckpoint()
+        checkpointRestored = false
+        // 0.4.64：同时取消可能在后台跑着的旧读题任务，防止其完成后把页面劫持到确认页/错误页（串题）。
+        readJob?.cancel()
         runModel = runCatching { inheritedSelection() }.getOrNull()
         stageStartedAt.clear()
         _state.value = LectureUiState(
@@ -216,9 +287,13 @@ class LectureViewModel(
     ) {
         val cleanText = text.trim()
         val image = imageBase64Jpeg?.takeIf { it.isNotBlank() } ?: return
+        // 0.4.65：重入守卫，已在跑时忽略（防双击重复计费）
+        if (_state.value.phase == LecturePhase.RUNNING) return
         readJob?.cancel()
         runJob?.cancel()
-        checkpoint = LectureCheckpoint()
+        // 0.4.66：磁盘恢复的断点只服务于「重新讲同一题」；读题确认页是新会话，始终新建检查点
+        if (!checkpointRestored) checkpoint = LectureCheckpoint()
+        checkpointRestored = false
         runModel = runCatching { inheritedSelection() }.getOrNull()
         stageStartedAt.clear()
         startTicker()
@@ -234,6 +309,9 @@ class LectureViewModel(
             generationComplete = false
         )
         readJob = viewModelScope.launch {
+            // 0.4.64：读题完成后若用户已重新出题/取消（runToken 变化），丢弃结果，
+            // 不再写 CONFIRM/ERROR 也不再停新任务的计时器——旧读题不得劫持新状态。
+            val token = runToken
             val outcome = pipeline.readQuestionOnly(
                 LectureInput(
                     text = cleanText,
@@ -241,7 +319,14 @@ class LectureViewModel(
                     subjectHint = subjectHint.trim(),
                     inheritedModel = runModel
                 )
-            ) { event -> _state.update { applyEvent(it, event) } }
+            ) { event ->
+                if (token == runToken) {
+                    _state.update { applyEvent(it, event) }
+                    // 0.4.66：读题完成的中间结果也落盘断点
+                    if (event is LectureEvent.Read) persistCheckpoint()
+                }
+            }
+            if (token != runToken) return@launch
             stopTicker()
             when (outcome) {
                 is LectureReadOutcome.Success -> _state.update {
@@ -275,6 +360,7 @@ class LectureViewModel(
         checkpoint.raw = text
         checkpoint.ocrText = ""
         checkpoint.readNote = "已确认题干（用户核对）"
+        persistCheckpoint()
         _state.update {
             it.copy(
                 phase = LecturePhase.RUNNING,
@@ -294,6 +380,10 @@ class LectureViewModel(
         readJob?.cancel()
         runJob?.cancel()
         stopTicker()
+        // 0.4.66：回到输入页意味着重新读题/换题，断点作废并清空落盘
+        checkpoint = LectureCheckpoint()
+        checkpointRestored = false
+        checkpointStore?.clear()
         _state.value = LectureUiState()
     }
 
@@ -309,7 +399,19 @@ class LectureViewModel(
                         conversationContext = context, inheritedModel = runModel, checkpoint = checkpoint
                     )
                 ) { event ->
-                    if (token == runToken) _state.update { applyEvent(it, event) }
+                    if (token == runToken) {
+                        _state.update { applyEvent(it, event) }
+                        // 0.4.66：各阶段完成时把检查点快照落盘，进程被杀后可从断点恢复
+                        when (event) {
+                            is LectureEvent.Read,
+                            is LectureEvent.Normalized,
+                            is LectureEvent.Verified,
+                            is LectureEvent.Retrieved,
+                            is LectureEvent.Prepared,
+                            is LectureEvent.LessonDraft -> persistCheckpoint()
+                            else -> Unit
+                        }
+                    }
                 }
                 stopTicker()
                 if (token != runToken) return@launch
@@ -338,6 +440,7 @@ class LectureViewModel(
                                 resumeLabel = checkpoint.resumeLabel
                             )
                         }
+                        persistCheckpoint()
                     }
                     is LectureResult.Failure -> {
                         // 0.4.47：备课分镜多次修复/重试仍失败 → 降级为纯文本讲解（不分镜），不把用户卡在失败页
@@ -383,6 +486,8 @@ class LectureViewModel(
                                 resumeLabel = checkpoint.resumeLabel
                             )
                         }
+                        // 0.4.66：失败时也落盘断点（空断点会被 Store 清空），供下次从断点继续
+                        persistCheckpoint()
                     }
                 }
             } catch (e: CancellationException) {
@@ -403,6 +508,29 @@ class LectureViewModel(
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * 0.4.70：从对话/其他模块带入一道新题（如 AI 调用 teach_problem）。
+     * 磁盘恢复的旧课断点只服务于「重开同一题」，不能覆盖用户刚带来的新题：
+     * 这里先丢弃恢复断点回到输入态，auto 时再立即开讲。
+     */
+    fun startNewQuestion(text: String, subjectHint: String, conversationContext: String, auto: Boolean) {
+        if (checkpointRestored) {
+            ++runToken
+            stopTicker()
+            runJob?.cancel()
+            readJob?.cancel()
+            checkpoint = LectureCheckpoint()
+            checkpointRestored = false
+            checkpointStore?.clear()
+            runModel = null
+            stageStartedAt.clear()
+            _state.value = LectureUiState()
+        }
+        if (auto && text.isNotBlank() && _state.value.phase == LecturePhase.INPUT) {
+            run(text, null, subjectHint, conversationContext)
         }
     }
 
@@ -542,17 +670,25 @@ class LectureViewModel(
                 confusedSteps = if (mode == FollowUpMode.CONFUSED) st.confusedSteps + stepIndex else st.confusedSteps
             )
         }
+        // 0.4.65：记录发起时的课题与 token——重新出题/取消后到达的旧回复不再串进新题的互动面板
+        val lessonId = lesson.createdAt
+        val token = runToken
         viewModelScope.launch {
             val history = _state.value.tutorTurns
             val result = runCatching { pipeline.followUp(lesson, stepIndex, mode, question, history, runModel) }
+            if (token != runToken) return@launch
             val inner = result.getOrNull()
             if (inner == null) {
-                _state.update { it.copy(tutorBusy = false, tutorError = result.exceptionOrNull()?.message ?: "答疑失败，请重试") }
+                _state.update {
+                    if (it.lesson?.createdAt == lessonId) {
+                        it.copy(tutorBusy = false, tutorError = result.exceptionOrNull()?.message ?: "答疑失败，请重试")
+                    } else it
+                }
                 return@launch
             }
             inner.onSuccess { reply ->
                 _state.update { st ->
-                    st.copy(
+                    if (st.lesson?.createdAt != lessonId) st else st.copy(
                         tutorTurns = LectureInteractionRules.appendTurn(
                             st.tutorTurns,
                             LectureTutorTurn(role = "ai", text = reply.say, stepIndex = stepIndex, board = reply.board, label = "续写")
@@ -562,7 +698,11 @@ class LectureViewModel(
                     )
                 }
             }.onFailure { e ->
-                _state.update { it.copy(tutorBusy = false, tutorError = e.message ?: "答疑失败，请重试") }
+                _state.update {
+                    if (it.lesson?.createdAt == lessonId) {
+                        it.copy(tutorBusy = false, tutorError = e.message ?: "答疑失败，请重试")
+                    } else it
+                }
             }
         }
     }
@@ -731,7 +871,10 @@ class LectureViewModel(
         ++runToken
         stopTicker()
         runJob?.cancel()
+        readJob?.cancel()
         checkpoint = LectureCheckpoint()
+        checkpointRestored = false
+        checkpointStore?.clear()
         runModel = null
         stageStartedAt.clear()
         _state.value = LectureUiState()

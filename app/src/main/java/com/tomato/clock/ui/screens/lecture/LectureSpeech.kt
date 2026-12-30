@@ -96,6 +96,9 @@ class LectureTts(context: Context) {
         if (!ready) return false
         return try {
             runCatching { e.setSpeechRate(0.95f * speed) }
+            // 0.4.69：改回 QUEUE_FLUSH——0.4.61 起 spokenCursor 守卫保证同一句只会发起一次朗读，
+            // 队列里永远只应有当前句；QUEUE_ADD 在异常路径（如重讲/快速推进）会让旧句残留队列里
+            // 排在后面重复读，表现为「同一句话反复朗读」。改 FLUSH 后新句发起时旧句立即出队。
             val r = e.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
             r == TextToSpeech.SUCCESS
         } catch (_: Throwable) {

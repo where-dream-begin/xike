@@ -36,6 +36,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.atan2
 import kotlin.random.Random
 
 /** 老师铅笔/红笔批注的统一颜色（暖橘红，像真实批改笔迹） */
@@ -105,7 +106,12 @@ internal fun PencilText(
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     val active = remember(text, marks) {
         marks.mapIndexedNotNull { idx, m ->
-            findMarkRange(text, m)?.let { range -> ActivePencilMark(idx, m, range) }
+            val from = findMarkRange(text, m) ?: return@mapIndexedNotNull null
+            val connector = isConnectorMark(m.style)
+            val to = if (connector) findMarkRange(text, m.copy(text = m.to)) else null
+            // 0.4.70：连线/箭头必须有可定位的终点，且起终点不能是同一段
+            if (connector && (m.to.isBlank() || to == null || to == from)) return@mapIndexedNotNull null
+            ActivePencilMark(idx, m, from, to)
         }
     }
     // 每条批注一份进度动画；key 只与批注顺序/内容有关，文字逐字增长时不会重播旧批注
@@ -152,7 +158,8 @@ internal fun PencilText(
                         pen = pen,
                         seedText = item.mark.text,
                         progress = progress,
-                        showTip = animateMarks && progress < 1f
+                        showTip = animateMarks && progress < 1f,
+                        toRange = item.toRange
                     )
                 }
             }
@@ -163,19 +170,26 @@ internal fun PencilText(
 private data class ActivePencilMark(
     val index: Int,
     val mark: LectureMark,
-    val range: IntRange
+    val range: IntRange,
+    /** 0.4.70：连线/箭头（style=line/arrow）的终点片段范围 */
+    val toRange: IntRange? = null
 ) {
-    val key: String get() = "$index|${mark.style}|${mark.text}|${mark.note}"
+    val key: String get() = "$index|${mark.style}|${mark.text}|${mark.to}|${mark.note}"
 }
 
-/** 不同笔迹的落笔时长（毫秒）：字越多画得越久，但设上下限保证不拖沓也不瞬移 */
+/** 0.4.70：连线 / 箭头批注工具 */
+internal fun isConnectorMark(style: String): Boolean = style == "line" || style == "arrow"
+
+/** 0.4.70：批注落笔速度整体放慢（约 1.7 倍），展示更流畅自然，不再「一瞬间就画完」 */
 private fun markDrawDuration(style: String, charCount: Int): Int = when (style) {
-    "wavy" -> (380 + charCount * 20).coerceIn(400, 980)
-    "box" -> (620 + charCount * 24).coerceIn(660, 1180)
-    "circle" -> (600 + charCount * 22).coerceIn(620, 1080)
-    "highlight" -> (420 + charCount * 18).coerceIn(440, 920)
-    "double" -> (520 + charCount * 20).coerceIn(520, 1020)
-    else -> (360 + charCount * 18).coerceIn(380, 880)
+    "wavy" -> (660 + charCount * 34).coerceIn(700, 1650)
+    "box" -> (1050 + charCount * 40).coerceIn(1100, 2000)
+    "circle" -> (1020 + charCount * 38).coerceIn(1060, 1860)
+    "highlight" -> (720 + charCount * 30).coerceIn(760, 1560)
+    "double" -> (900 + charCount * 34).coerceIn(900, 1740)
+    "line" -> 900
+    "arrow" -> 1180
+    else -> (620 + charCount * 30).coerceIn(660, 1500)
 }
 
 private fun DrawScope.drawPencilMark(
@@ -185,10 +199,17 @@ private fun DrawScope.drawPencilMark(
     pen: Color,
     seedText: String,
     progress: Float,
-    showTip: Boolean
+    showTip: Boolean,
+    toRange: IntRange? = null
 ) {
     val len = layout.layoutInput.text.length
     if (range.first < 0 || range.last >= len) return
+    // 0.4.70：连线 / 箭头——从起点文字框边缘连到终点文字框边缘，箭头在最后 28% 进度补上
+    if (isConnectorMark(style) && toRange != null) {
+        if (toRange.first < 0 || toRange.last >= len) return
+        drawConnectorMark(layout, range, toRange, style == "arrow", pen, progress, showTip)
+        return
+    }
     // 按行聚合包围盒（跨行批注逐行画）
     val boxes = LinkedHashMap<Int, Rect>()
     var offset = range.first
@@ -266,6 +287,99 @@ private fun DrawScope.drawPartialStroke(
         drawCircle(color = PencilTip, radius = width * 1.25f, center = pos)
         drawCircle(color = Color.White.copy(alpha = 0.55f), radius = width * 0.42f, center = pos)
     }
+}
+
+/** 0.4.70：某段文字的包围盒（跨行取并集） */
+private fun DrawScope.rangeRect(layout: TextLayoutResult, range: IntRange): Rect? {
+    var out: Rect? = null
+    var offset = range.first
+    while (offset <= range.last) {
+        val line = layout.getLineForOffset(offset)
+        val box = layout.getBoundingBox(offset)
+        val cur = out
+        out = if (cur == null) box else if (cur.top == box.top) {
+            Rect(min(cur.left, box.left), min(cur.top, box.top), max(cur.right, box.right), max(cur.bottom, box.bottom))
+        } else {
+            Rect(min(cur.left, box.left), min(cur.top, box.top), max(cur.right, box.right), max(cur.bottom, box.bottom))
+        }
+        offset++
+        // 跳过同一行余下部分，避免长段逐字循环
+        if (line == layout.getLineForOffset(offset.coerceAtMost(range.last))) {
+            val lineEnd = layout.getLineEnd(line).coerceAtMost(range.last + 1)
+            if (lineEnd > offset) offset = lineEnd
+        }
+    }
+    return out
+}
+
+/** 矩形边界上朝向 [toward] 的交点：连线从文字边缘出发，不压住文字 */
+private fun edgePoint(rect: Rect, toward: Offset): Offset {
+    val cx = rect.center.x
+    val cy = rect.center.y
+    val dx = toward.x - cx
+    val dy = toward.y - cy
+    if (abs(dx) < 0.01f && abs(dy) < 0.01f) return Offset(cx, cy)
+    val hw = rect.width / 2f
+    val hh = rect.height / 2f
+    val tx = if (abs(dx) > 0.01f) hw / abs(dx) else Float.MAX_VALUE
+    val ty = if (abs(dy) > 0.01f) hh / abs(dy) else Float.MAX_VALUE
+    val t = min(tx, ty)
+    return Offset(cx + dx * t, cy + dy * t)
+}
+
+/** 0.4.70：手绘连线 / 箭头（从起点文字边缘指向终点文字边缘） */
+private fun DrawScope.drawConnectorMark(
+    layout: TextLayoutResult,
+    fromRange: IntRange,
+    toRange: IntRange,
+    arrow: Boolean,
+    pen: Color,
+    progress: Float,
+    showTip: Boolean
+) {
+    val fromRect = rangeRect(layout, fromRange) ?: return
+    val toRect = rangeRect(layout, toRange) ?: return
+    val start = edgePoint(fromRect, toRect.center)
+    val end = edgePoint(toRect, fromRect.center)
+    val dx = end.x - start.x
+    val dy = end.y - start.y
+    val dist = hypot(dx, dy)
+    if (dist < 1f) return
+    val rand = Random(fromRange.first * 131 + toRange.first * 17 + if (arrow) 7 else 3)
+    val stroke = 1.7.dp.toPx()
+    val ink = pen.copy(alpha = 0.90f)
+    // 轻微弧度：像老师随手一拉的连线
+    val nx = -dy / dist
+    val ny = dx / dist
+    val bend = (rand.nextFloat() - 0.5f) * dist.coerceAtMost(36.dp.toPx()) * 0.10f
+    val cx = (start.x + end.x) / 2f + nx * bend
+    val cy = (start.y + end.y) / 2f + ny * bend
+    val line = Path().apply {
+        moveTo(start.x, start.y)
+        quadraticTo(cx, cy, end.x, end.y)
+    }
+    val lineP = if (arrow) (progress / 0.74f).coerceIn(0f, 1f) else progress.coerceIn(0f, 1f)
+    drawPartialStroke(line, ink, stroke, lineP, showTip && (!arrow || progress < 0.74f))
+    if (!arrow || progress <= 0.74f) return
+    // 箭头：在终点补两撇，方向沿末段切线
+    val headP = ((progress - 0.74f) / 0.26f).coerceIn(0f, 1f)
+    val tangent = Offset(end.x - cx, end.y - cy)
+    val baseAngle = kotlin.math.atan2(tangent.y.toDouble(), tangent.x.toDouble())
+    val len = 8.5.dp.toPx()
+    val wing = 0.52
+    val p1 = Offset(
+        end.x - (len * cos(baseAngle - wing)).toFloat(),
+        end.y - (len * sin(baseAngle - wing)).toFloat()
+    )
+    val p2 = Offset(
+        end.x - (len * cos(baseAngle + wing)).toFloat(),
+        end.y - (len * sin(baseAngle + wing)).toFloat()
+    )
+    val head = Path().apply {
+        moveTo(p1.x, p1.y); lineTo(end.x, end.y); lineTo(p2.x, p2.y)
+    }
+    drawPartialStroke(head, ink, stroke, headP, showTip)
+    if (headP >= 1f) drawCircle(color = ink, radius = stroke * 0.7f, center = end)
 }
 
 /** 手绘波浪线：波距、振幅、基线都随机漂移；主笔先走，末段用轻笔回描 */

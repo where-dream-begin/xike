@@ -7,13 +7,13 @@ import android.os.Looper
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -56,42 +56,48 @@ fun LatexMathText(
     marks: List<LectureMark> = emptyList(),
     activeMarkCount: Int = marks.size,
     allowHorizontalScroll: Boolean = false,
+    /** 0.4.64：scrollX 混合模式——文本段落按容器宽折行，只有超宽公式撑开自然宽度供左右滑动 */
+    wrapText: Boolean = false,
     onHorizontalOverflow: (Boolean) -> Unit = {}
 ) {
     val density = LocalDensity.current
     val scale = density.fontScale
-    val html = remember(text, dark, fontSize, lineHeight, scale, marks, allowHorizontalScroll) {
-        LatexHtml.page(
-            text = text,
-            dark = dark,
-            fontSizePx = fontSize.value * scale,
-            lineHeightPx = lineHeight.value * scale,
-            marks = marks,
-            scrollX = allowHorizontalScroll
-        )
-    }
-    var heightDp by remember { mutableStateOf(0) }
-    // 按 html 重置自然宽度，避免切换步骤时沿用上一条超长公式的宽度
-    var widthPx by remember(html) { mutableStateOf(0) }
     var webRef by remember { mutableStateOf<WebView?>(null) }
     val handler = remember { Handler(Looper.getMainLooper()) }
     val activeRef = remember { mutableIntStateOf(activeMarkCount) }
     activeRef.intValue = activeMarkCount
     val overflowCb by rememberUpdatedState(onHorizontalOverflow)
-    // 批注随讲解逐条出现：不重载页面，只通知页面显示前 N 条
-    LaunchedEffect(activeMarkCount, html) {
-        webRef?.evaluateJavascript(
-            "window.__xikeSetMarks&&window.__xikeSetMarks($activeMarkCount)",
-            null
-        )
-    }
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val maxW = maxWidth
+        val html = remember(text, dark, fontSize, lineHeight, scale, marks, allowHorizontalScroll, wrapText, maxW) {
+            LatexHtml.page(
+                text = text,
+                dark = dark,
+                fontSizePx = fontSize.value * scale,
+                lineHeightPx = lineHeight.value * scale,
+                marks = marks,
+                scrollX = allowHorizontalScroll,
+                wrapWidthPx = if (wrapText) maxW.value else 0f
+            )
+        }
+        // 0.4.64：切换内容时高度清零，不再沿用旧公式/旧步骤的容器高度（避免白闪与连续跳变）
+        var heightDp by remember(html) { mutableStateOf(0) }
+        // 按 html 重置自然宽度，避免切换步骤时沿用上一条超长公式的宽度
+        var widthPx by remember(html) { mutableStateOf(0) }
+        // 批注随讲解逐条出现：不重载页面，只通知页面显示前 N 条
+        LaunchedEffect(activeMarkCount, html) {
+            webRef?.evaluateJavascript(
+                "window.__xikeSetMarks&&window.__xikeSetMarks($activeMarkCount)",
+                null
+            )
+        }
+
         val naturalW = if (allowHorizontalScroll && widthPx > 0) widthPx.coerceAtMost(12000).dp else null
         val desiredW = if (naturalW != null) maxOf(maxW, naturalW) else maxW
         val overflow = naturalW != null && naturalW > maxW + 0.5.dp
-        val scrollState = rememberScrollState()
+        // 0.4.65：横向滚动偏移按 html 重建——上一条公式滑到中段后，下一条公式从头显示
+        val scrollState = remember(html) { ScrollState(0) }
         LaunchedEffect(overflow) { overflowCb(overflow) }
         Box(
             Modifier.fillMaxWidth().then(
@@ -102,23 +108,13 @@ fun LatexMathText(
                 }
             )
         ) {
-            Box(Modifier.width(desiredW).height(if (heightDp > 0) heightDp.dp else 46.dp)) {
+            // 0.4.70：公式框默认高度 46dp → 76dp，测量完成前/公式行高较大时不再被裁切遮挡
+            Box(Modifier.width(desiredW).height(if (heightDp > 0) heightDp.dp else 76.dp)) {
                 AndroidView(
                     modifier = Modifier.fillMaxWidth().graphicsLayer { alpha = if (heightDp > 0) 1f else 0f },
                     factory = { ctx ->
-                        WebView(ctx).apply {
-                            setBackgroundColor(AndroidColor.TRANSPARENT)
-                            settings.javaScriptEnabled = true
-                            settings.allowFileAccess = true
-                            settings.domStorageEnabled = false
-                            @Suppress("DEPRECATION")
-                            settings.blockNetworkLoads = true
-                            isVerticalScrollBarEnabled = false
-                            isHorizontalScrollBarEnabled = false
-                            overScrollMode = View.OVER_SCROLL_NEVER
-                            isFocusable = false
-                            // 触摸交给外层 Compose：纵向给父列表，横向给 horizontalScroll，WebView 自己不抢手势
-                            setOnTouchListener { _, _ -> true }
+                        // 0.4.66：从共享池取 WebView（复用实例只重挂 KaTeX 页面），不再每段公式新建一个
+                        LatexWebViewPool.acquire(ctx).apply {
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     super.onPageFinished(view, url)
@@ -153,8 +149,51 @@ fun LatexMathText(
     }
     DisposableEffect(Unit) {
         onDispose {
-            webRef?.destroy()
+            // 0.4.66：归还共享池而不是 destroy——滚动重建/页面切换时复用，不再反复冷启动白屏
+            webRef?.let { LatexWebViewPool.release(it) }
             webRef = null
+        }
+    }
+}
+
+/**
+ * 0.4.66：LaTeX 公式 WebView 共享池（上限 4 个）。
+ * - 用 [MutableContextWrapper] 创建，复用时重绑当前 context，避免跨 Activity 泄漏；
+ * - acquire 时先从旧父级摘除；release 时脱离父级、context 退回 application 再入池，超上限才 destroy；
+ * - 复用实例的 webViewClient / JS Bridge 在每次 factory 里重新注册，回调始终指向当前组合。
+ */
+private object LatexWebViewPool {
+    private const val MAX_POOL = 4
+    private val pool = ArrayDeque<WebView>()
+
+    fun acquire(context: android.content.Context): WebView {
+        val reused = synchronized(pool) { pool.removeFirstOrNull() }
+        if (reused != null) {
+            (reused.parent as? android.view.ViewGroup)?.removeView(reused)
+            (reused.context as? android.content.MutableContextWrapper)?.baseContext = context
+            return reused
+        }
+        return WebView(android.content.MutableContextWrapper(context)).apply {
+            setBackgroundColor(AndroidColor.TRANSPARENT)
+            settings.javaScriptEnabled = true
+            settings.allowFileAccess = true
+            settings.domStorageEnabled = false
+            @Suppress("DEPRECATION")
+            settings.blockNetworkLoads = true
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFocusable = false
+            // 触摸交给外层 Compose：纵向给父列表，横向给 horizontalScroll，WebView 自己不抢手势
+            setOnTouchListener { _, _ -> true }
+        }
+    }
+
+    fun release(wv: WebView) {
+        (wv.parent as? android.view.ViewGroup)?.removeView(wv)
+        (wv.context as? android.content.MutableContextWrapper)?.baseContext = wv.context.applicationContext
+        synchronized(pool) {
+            if (pool.size < MAX_POOL) pool.addLast(wv) else wv.destroy()
         }
     }
 }

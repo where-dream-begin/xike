@@ -80,6 +80,11 @@ class OcrClientImpl(
             throw e
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
+            // 0.4.64：超时给出可行动的提示，不再把裸的 "timeout" 直接抛给用户
+            val isTimeout = e is java.net.SocketTimeoutException
+            if (isTimeout) {
+                return OcrResult.Failure("读题超时：视觉模型响应较慢（题图较大或模型负载高），请重试一次，或换用更快的 OCR 模型")
+            }
             return OcrResult.Failure("OCR 请求失败：${e.message?.take(200) ?: "网络异常"}")
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -137,7 +142,8 @@ internal fun normalizeOcrEndpoint(baseUrl: String): String {
 
 internal fun defaultOcrHttpClient(): OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(10, TimeUnit.SECONDS)
-    .readTimeout(45, TimeUnit.SECONDS)
+    // 0.4.64：多模态模型读 1600-2048px 题图经常超过 45 秒，放宽到 120 秒减少误报超时
+    .readTimeout(120, TimeUnit.SECONDS)
     .writeTimeout(30, TimeUnit.SECONDS)
     .build()
 

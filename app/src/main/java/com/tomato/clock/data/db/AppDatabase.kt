@@ -39,7 +39,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         // —— 0.4.9：可编辑的空学科 / 文件拖放归类 ——
         SubjectEntity::class
     ],
-    version = 15,
+    version = 16,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -202,6 +202,13 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE todos ADD COLUMN cycleIndex INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE todos ADD COLUMN cycleTotal INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE todos ADD COLUMN cycleBreakMinutes INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v15→v16（0.4.70）：跨待办引用副本记住源文档 id，源文档编辑后可同步副本 */
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE workspace_docs ADD COLUMN refDocId INTEGER NOT NULL DEFAULT 0")
             }
         }
 

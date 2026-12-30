@@ -166,6 +166,26 @@ class LecturePipelineTest {
         put("steps", JsonArray(steps))
     }
 
+    // 0.4.70：备课 prompt 必须携带动态讲题策略、板书同步与连线/箭头批注规则
+    @Test
+    fun preparePromptCarriesDynamicStrategyAndBoardSyncRules() {
+        val p = LecturePipeline(FakeLectureAi(), null, null)
+        val prompt = p.preparePrompt(
+            problem = LectureProblem(normalizedText = "已知函数 f(x)=x^2-4x+3，求在 [0,3] 上的最值"),
+            sources = emptyList(),
+            conversationContext = "【学生学情与今日状态】今日专注：0 段，共 0 分钟",
+            personalNotes = ""
+        )
+        assertTrue(prompt.contains("学生学情与今日状态"))
+        assertTrue(prompt.contains("禁止一上来就展示完整解题过程"))
+        assertTrue(prompt.contains("得分关键步骤一个都不能少"))
+        assertTrue(prompt.contains("文字稿与板书逐行同步"))
+        assertTrue(prompt.contains("列个小表格"))
+        assertTrue(prompt.contains("Markdown 表格"))
+        assertTrue(prompt.contains("line（连线）"))
+        assertTrue(prompt.contains("arrow（箭头）"))
+    }
+
     // ------------------------------------------------------------------
     // 测试夹具：Fake 依赖
     // ------------------------------------------------------------------

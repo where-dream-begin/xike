@@ -78,6 +78,12 @@ class WorkspaceFileParser(
         val mime = resolver.getType(uri).orEmpty().lowercase()
         val format = DocumentFormatDetector.detect(name, mime)
         val total = sizeOf(uri)
+        // 0.4.68（E-230）：选择器接受任意类型文件，误选大视频/镜像全量读入会 OOM 崩溃；体积已知且超限直接拒绝
+        if (total > MAX_SOURCE_BYTES) {
+            val msg = "文件过大：${total / (1024 * 1024)} MB，超过 ${MAX_SOURCE_BYTES / (1024 * 1024)} MB 上限。请压缩或拆分后再上传"
+            onProgress(WorkspaceParseProgress(ParseStage.FAILED, msg))
+            return@withContext WorkspaceParseResult(false, title = name, message = msg)
+        }
         try {
             when (format) {
                 DocumentFormat.IMAGE -> parseImage(uri, name, subjectHint, total, onProgress)
@@ -362,6 +368,10 @@ class WorkspaceFileParser(
                 if (n == 0) continue
                 out.write(buf, 0, n)
                 read += n
+                // 0.4.68（E-230）：体积未知（sizeOf 返回 -1）时读超上限也要中途拦截，不能等 OOM
+                if (out.size() > MAX_SOURCE_BYTES) {
+                    throw ParseException("文件超过 ${MAX_SOURCE_BYTES / (1024 * 1024)} MB 上限，请压缩或拆分后再上传")
+                }
                 val percent = if (total > 0) ((read * 100) / total).toInt().coerceIn(0, 100) else 0
                 if (percent != lastPercent) {
                     lastPercent = percent
@@ -421,6 +431,11 @@ class WorkspaceFileParser(
     companion object {
         /** 单文档正文上限 120 万字；超过时 capMarkdown 会明确提示，不再莫名 2 万字截断。 */
         const val MAX_CHARS = 1_200_000
+        /**
+         * 0.4.68（E-230）：源文件体积上限（字节）。文件选择器接受任意类型（任意 MIME），全量读入前必须设防，
+         * 否则误选几 GB 的视频/镜像直接 OOM 崩溃。照片/文档通常 <30MB，50MB 覆盖绝大多数合法资料。
+         */
+        const val MAX_SOURCE_BYTES = 50 * 1024 * 1024
         /** 防止一次点击把 300 页 PDF 都送给视觉模型；超过时明确标注未处理页。 */
         const val MAX_PDF_PAGES = 30
         /** 0.4.8：音视频 base64 进请求体的单文件上限（内存与网关请求体都吃不消更大）。 */

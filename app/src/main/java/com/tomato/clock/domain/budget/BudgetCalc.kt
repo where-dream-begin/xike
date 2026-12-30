@@ -9,13 +9,27 @@ object BudgetCalc {
     /** 预设类目（000 §4.2 category 枚举字符串来源；自定义类目允许任意 ≤10 字字符串） */
     val DEFAULT_CATEGORIES = listOf("餐饮", "学习资料", "交通", "日用", "娱乐", "其他")
 
-    /** 元字符串 → 分（Long）。非法/负数/超 3 位小数返回 null；"12.5"→1250、"12.50"→1250、"0.01"→1 */
+    /**
+     * 元字符串 → 分（Long）。非法/负数/超 3 位小数返回 null；"12.5"→1250、"12.50"→1250、"0.01"→1。
+     * 0.4.68（E-231）：按字符串段解析，不再经 toDouble()*100——二进制浮点表示略小于真值时
+     * toLong() 向下截断，"4.35"→434、"2.05"→204、"0.29"→28，金额系统性少记 1 分。
+     */
     fun parseYuanToCents(input: String): Long? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null
         val regex = Regex("""^\d+(\.\d{1,2})?$""")
         if (!regex.matches(trimmed)) return null
-        val cents = (trimmed.toDouble() * 100).toLong()
+        val dot = trimmed.indexOf('.')
+        val cents: Long = if (dot < 0) {
+            (trimmed.toLongOrNull() ?: return null) * 100
+        } else {
+            val intPart = trimmed.substring(0, dot).toLongOrNull() ?: return null
+            val frac = trimmed.substring(dot + 1)
+            val fracCents = if (frac.length == 1) frac.toLong() * 10 else frac.toLong()
+            // 12 位整数 × 100 在 Long 范围内（≤ 9.2e18），超长输入直接视为非法
+            if (intPart > 9_000_000_000_000L) return null
+            intPart * 100 + fracCents
+        }
         return if (cents > 0) cents else null
     }
 

@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +40,7 @@ import com.tomato.clock.domain.lecture.MathPretty
 import com.tomato.clock.domain.lecture.fmtNumber
 import com.tomato.clock.ui.theme.GlassPalette
 import com.tomato.clock.ui.theme.rememberGlassPalette
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -51,6 +51,8 @@ import kotlin.math.max
 fun LectureGraphCard(step: LectureStep, progress: Float, modifier: Modifier = Modifier) {
     val p = rememberGlassPalette()
     val params = step.params
+    // 0.4.65：模型输出重复参数名时只保留首个滑块，避免两个滑块绑同一个值联动跳变
+    val shownParams = remember(step) { params.distinctBy { it.name } }
     var values by remember(step) { mutableStateOf(params.associate { it.name to it.value }) }
     val expr = remember(step, values) { MathExpression.substitute(step.visual.expression, values) }
     val facts = remember(expr) { GraphFactsAnalyzer.analyze(expr) }
@@ -66,9 +68,9 @@ fun LectureGraphCard(step: LectureStep, progress: Float, modifier: Modifier = Mo
 
     Column(modifier.fillMaxWidth()) {
         LectureVisualCanvas(visual = visual, progress = progress, modifier = Modifier.fillMaxWidth())
-        if (params.isNotEmpty()) {
+        if (shownParams.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
-            params.forEach { param ->
+            shownParams.forEach { param ->
                 val v = values[param.name] ?: param.value
                 GlassParamSlider(
                     param = param, value = v,
@@ -101,14 +103,36 @@ private fun GlassParamSlider(param: LectureParam, value: Double, onChange: (Doub
         Box(
             Modifier.weight(1f).height(28.dp)
                 .pointerInput(param) {
-                    // 一次手势上下文里同时处理「点哪里跳哪里」和「按住拖动」，避免两个 detector 抢事件
+                    // 0.4.65：横向拖动调参、单击（未拖动）跳到点击位置；纵向拖动不消费事件，
+                    // 让父级列表正常滚动——此前 drag 消费全方向手势，手指落在滑块上页面就滚不动
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
-                        onChange(param.snap(param.min + span * (down.position.x / size.width)))
-                        down.consume()
-                        drag(down.id) { change ->
-                            onChange(param.snap(param.min + span * (change.position.x / size.width)))
-                            change.consume()
+                        var horizontal = false
+                        val slop = viewConfiguration.touchSlop
+                        var last = down.position
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (!horizontal) {
+                                    onChange(param.snap(param.min + span * (change.position.x / size.width)))
+                                }
+                                break
+                            }
+                            val pos = change.position
+                            val dx = pos.x - last.x
+                            val dy = pos.y - last.y
+                            last = pos
+                            if (!horizontal) {
+                                if (abs(dx) > slop && abs(dx) >= abs(dy)) {
+                                    horizontal = true
+                                    onChange(param.snap(param.min + span * (pos.x / size.width)))
+                                    change.consume()
+                                }
+                            } else {
+                                onChange(param.snap(param.min + span * (pos.x / size.width)))
+                                change.consume()
+                            }
                         }
                     }
                 }

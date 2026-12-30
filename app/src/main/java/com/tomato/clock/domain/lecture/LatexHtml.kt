@@ -91,6 +91,11 @@ object LatexHtml {
         return MATH_SIGNAL.containsMatchIn(t) || t.contains('\\')
     }
 
+    /** 0.4.65：片段是否含中日韩字符（KaTeX 遇到未包 \text 的中文会报 Unknown character）。 */
+    internal fun hasPlainCjk(s: String): Boolean = s.any {
+        it.code in 0x3000..0x9FFF || it.code in 0xF900..0xFAFF || it.code in 0xFF00..0xFFEF
+    }
+
     /** 生成完整 HTML 页面（相对路径引用同目录 katex.min.css / katex.min.js / fonts/）。 */
     fun page(
         text: String,
@@ -99,7 +104,9 @@ object LatexHtml {
         lineHeightPx: Float,
         marks: List<LectureMark> = emptyList(),
         /** 0.4.60：单条公式超宽时按自然宽度排版并上报宽度，交给 Compose 横向滚动 */
-        scrollX: Boolean = false
+        scrollX: Boolean = false,
+        /** 0.4.64：>0 时（scrollX 混合模式）文本段落按此宽度折行，仅公式不折行撑开宽度 */
+        wrapWidthPx: Float = 0f
     ): String {
         val ink = if (dark) "#E3DCCF" else "#1B1915"
         val body = bodyHtml(text)
@@ -121,6 +128,10 @@ object LatexHtml {
             append(".li:before{content:'•';position:absolute;left:1px;opacity:.72;}")
             append(".display{margin:7px 0;text-align:center;overflow-x:auto;overflow-y:hidden;}")
             append(".katex{font-size:1.06em;} .katex-display{margin:0.25em 0;}")
+            // 0.4.70：Markdown 表格（文字稿说「列个小表格」时板书同步生成的表格）
+            append(".tbl{border-collapse:collapse;margin:6px 0;font-size:.94em;line-height:1.5;}")
+            append(".tbl th,.tbl td{border:1px solid rgba(128,128,128,.42);padding:3px 8px;text-align:center;white-space:nowrap;}")
+            append(".tbl th{font-weight:700;background:rgba(128,128,128,.10);}")
             // 0.4.53/0.4.54：手写批注覆盖层（SVG 手绘不规则笔迹：波浪线 / 框 / 圈 / 荧光笔 / 下划线 / 双下划线 + 旁批）
             append(".mk{position:absolute;pointer-events:none;overflow:visible;opacity:0;transition:opacity .22s ease;}")
             append(".mk.on{opacity:1;}")
@@ -134,6 +145,11 @@ object LatexHtml {
                 append("body.xs #content{width:max-content;}")
                 append("body.xs .display{overflow:visible;text-align:center;}")
                 append("body.xs .katex-display{margin:0.25em 0;white-space:nowrap;}")
+                // 0.4.64：混合模式（板书/题干/换我来讲）——文本段落仍按容器宽折行，只有超宽公式撑开宽度
+                if (wrapWidthPx > 0f) {
+                    val wrapPx = wrapWidthPx.toInt().coerceAtLeast(120)
+                    append("body.xs .p,body.xs .h,body.xs .li{max-width:${wrapPx}px;}")
+                }
             }
             append("</style></head><body")
             if (scrollX) append(" class=\"xs\"")
@@ -199,7 +215,7 @@ object LatexHtml {
         if (marks.isEmpty()) return "[]"
         return marks.mapIndexed { idx, m ->
             val cands = markCandidates(m.text).joinToString(",") { "\"${escapeJs(it)}\"" }
-            "{\"i\":$idx,\"s\":\"${escapeJs(m.style)}\",\"n\":\"${escapeJs(m.note)}\",\"c\":[$cands]}"
+            "{\"i\":$idx,\"s\":\"${escapeJs(m.style)}\",\"n\":\"${escapeJs(m.note)}\",\"t\":\"${escapeJs(m.to)}\",\"c\":[$cands]}"
         }.joinToString(",", "[", "]")
     }
 
@@ -247,8 +263,20 @@ object LatexHtml {
         append("lines[li].left=Math.min(lines[li].left,r.left);lines[li].right=Math.max(lines[li].right,r.right);")
         append("lines[li].top=Math.min(lines[li].top,r.top);lines[li].bottom=Math.max(lines[li].bottom,r.bottom);mg=true;break;}}")
         append("if(!mg)lines.push({left:r.left,right:r.right,top:r.top,bottom:r.bottom});}")
-        append("var style=mark.s||'wavy';var els=[];")
-        append("for(var li2=0;li2<lines.length;li2++){var L=lines[li2];var left=L.left-base.left;var top=L.top-base.top;")
+        append("var style=mark.s||'wavy';var els=[];var isConn=(style==='line'||style==='arrow');")
+        // 0.4.70：连线 / 箭头批注——从 text 所在文字框边缘连到 to 所在文字框边缘（箭头在末段补两撇）
+        append("if(isConn){var tr=(mark.t&&mark.t.length)?findMark(idx,{c:[mark.t]}):null;")
+        append("if(tr&&tr.length){var fL=lines[0];var fb={left:fL.left-base.left,right:fL.right-base.left,top:fL.top-base.top,bottom:fL.bottom-base.top};")
+        append("var t0=tr[0];var tb={left:t0.left-base.left,right:t0.right-base.left,top:t0.top-base.top,bottom:t0.bottom-base.top};")
+        append("for(var ti=1;ti<tr.length;ti++){var rq=tr[ti];tb.left=Math.min(tb.left,rq.left-base.left);tb.right=Math.max(tb.right,rq.right-base.left);tb.top=Math.min(tb.top,rq.top-base.top);tb.bottom=Math.max(tb.bottom,rq.bottom-base.top);}")
+        append("var fcx=(fb.left+fb.right)/2,fcy=(fb.top+fb.bottom)/2,tcx=(tb.left+tb.right)/2,tcy=(tb.top+tb.bottom)/2;")
+        append("var aPt=edgeOf(fb,tcx,tcy),bPt=edgeOf(tb,fcx,fcy);")
+        append("var minX=Math.min(aPt.x,bPt.x)-10,minY=Math.min(aPt.y,bPt.y)-10,maxX=Math.max(aPt.x,bPt.x)+10,maxY=Math.max(aPt.y,bPt.y)+10;")
+        append("var cr=rng((mark.i||0)*7919+(style==='arrow'?31:29));var sP=connPaths(aPt.x-minX,aPt.y-minY,bPt.x-minX,bPt.y-minY,cr,style==='arrow');")
+        append("if(sP){var csvg=mkSvg(minX,minY,maxX-minX,maxY-minY);addPath(csvg,sP.main,PEN,1.8,0.9,false,'main');")
+        append("if(sP.head)addPath(csvg,sP.head,PEN,1.7,0.9,false,'echo');")
+        append("csvg.setAttribute('data-mi',String(mi));content.appendChild(csvg);els.push(csvg);}}}")
+        append("else for(var li2=0;li2<lines.length;li2++){var L=lines[li2];var left=L.left-base.left;var top=L.top-base.top;")
         append("var w=L.right-L.left;var h=L.bottom-L.top;var padX=8,padY=7;")
         append("var svg=mkSvg(left-padX,top-padY,w+padX*2,h+padY*2);")
         append("var x0=padX,x1=padX+w,y0=padY,y1=padY+h;")
@@ -285,7 +313,7 @@ object LatexHtml {
         append("function applyMarks(){var newly=[];")
         append("for(var i=0;i<markEls.length;i++){var e=markEls[i];var want=e.mi<markActive;")
         append("if(want&&!e.on){newly.push(e);}else if(!want&&e.on){stopMarkAnim(e);}}")
-        append("for(var k=0;k<newly.length;k++){startMarkAnim(newly[k],k*160);}}")
+        append("for(var k=0;k<newly.length;k++){startMarkAnim(newly[k],k*260);}}")
         append("window.__xikeSetMarks=function(n){markActive=typeof n==='number'?n:0;")
         append("if(!markEls.length)layoutMarks();else applyMarks();report();};")
         // 0.4.58：逐笔绘制动画——笔尖沿路径走，主笔/复描/第二圈依次落笔，荧光笔从左往右扫
@@ -308,7 +336,7 @@ object LatexHtml {
         append("for(var si=0;si<svgs.length;si++){var svg=svgs[si];svg.classList.add('on');")
         append("var tip=document.createElementNS(NS,'circle');tip.setAttribute('class','pentip');tip.setAttribute('r','2.2');")
         append("tip.setAttribute('fill',PEN);tip.setAttribute('stroke','#fff');tip.setAttribute('stroke-width','0.8');tip.setAttribute('opacity','0');")
-        append("svg.appendChild(tip);var my=[];var lineStart=delay+si*110;")
+        append("svg.appendChild(tip);var my=[];var lineStart=delay+si*180;")
         append("var ps=svg.querySelectorAll('path');var mainP=null,echoP=null,fill1=null,fill2=null;")
         append("for(var pi=0;pi<ps.length;pi++){var p=ps[pi];var role=p.getAttribute('data-role')||'main';")
         append("if(role==='main')mainP=p;else if(role==='echo')echoP=p;else if(role==='fill1')fill1=p;else if(role==='fill2')fill2=p;}")
@@ -322,12 +350,12 @@ object LatexHtml {
         append("rect.setAttribute('height',bb.height+4);rect.setAttribute('width','0');cp.appendChild(rect);defs.appendChild(cp);")
         append("path.setAttribute('clip-path','url(#'+id+')');")
         append("return {kind:'fill',path:path,rect:rect,tip:tip,bb:bb,start:start,dur:dur,svg:svg};}")
-        append("if(fill1){var fw=0;try{fw=fill1.getBBox().width;}catch(e){}var fd=Math.max(280,Math.min(820,fw*2.4));")
+        append("if(fill1){var fw=0;try{fw=fill1.getBBox().width;}catch(e){}var fd=Math.max(480,Math.min(1400,fw*4.0));")
         append("my.push(mkFill(fill1,lineStart,fd,1));")
-        append("if(fill2){var f2d=Math.max(220,Math.min(560,fd*0.62));my.push(mkFill(fill2,lineStart+fd*0.46,f2d,2));}}")
-        append("else{var mainDur=0;if(mainP){var ml=0;try{ml=mainP.getTotalLength();}catch(e){}mainDur=Math.max(300,Math.min(1100,ml*1.15));")
+        append("if(fill2){var f2d=Math.max(380,Math.min(960,fd*0.62));my.push(mkFill(fill2,lineStart+fd*0.46,f2d,2));}}")
+        append("else{var mainDur=0;if(mainP){var ml=0;try{ml=mainP.getTotalLength();}catch(e){}mainDur=Math.max(520,Math.min(1900,ml*1.95));")
         append("var m=mkStroke(mainP,lineStart,mainDur);if(m){my.push(m);}}")
-        append("if(echoP){var el=0;try{el=echoP.getTotalLength();}catch(e){}if(el>0){var ed=Math.max(220,Math.min(640,el*0.55));")
+        append("if(echoP){var el=0;try{el=echoP.getTotalLength();}catch(e){}if(el>0){var ed=Math.max(380,Math.min(1100,el*0.95));")
         append("var es=lineStart+(mainDur>0?mainDur*0.58:0);var e2=mkStroke(echoP,es,ed);if(e2)my.push(e2);}}}")
         append("for(var q=0;q<my.length;q++){passes.push(my[q]);var eEnd=my[q].start+my[q].dur;if(eEnd>totalEnd)totalEnd=eEnd;}}")
         append("var started=performance.now();")
@@ -349,11 +377,23 @@ object LatexHtml {
         append("for(var ti=0;ti<svgs.length;ti++){var tps=svgs[ti].querySelector('.pentip');if(tps)tps.setAttribute('opacity','0');}")
         append("entry.raf=0;return;}entry.raf=requestAnimationFrame(frame);}")
         append("for(var ni=0;ni<notes.length;ni++){(function(noteEl){")
-        append("var tid=setTimeout(function(){noteEl.classList.add('on');},Math.max(200,totalEnd-delay+120));")
+        append("var tid=setTimeout(function(){noteEl.classList.add('on');},Math.max(240,totalEnd-delay+180));")
         append("entry.timers.push(tid);})(notes[ni]);}")
         append("entry.raf=requestAnimationFrame(frame);}")
         // 0.4.54：手绘笔迹工具——确定性伪随机抖动 + SVG 路径
         append("function rng(seed){var s=(seed|0)||1;return function(){s=(s*1664525+1013904223)|0;return ((s>>>0)/4294967296);};}")
+        // 0.4.70：连线/箭头几何——文字框边缘交点 + 带轻微弧度的连线与箭头两撇
+        append("function edgeOf(b,tx,ty){var cx=(b.left+b.right)/2,cy=(b.top+b.bottom)/2;var dx=tx-cx,dy=ty-cy;")
+        append("if(Math.abs(dx)<0.01&&Math.abs(dy)<0.01)return {x:cx,y:cy};")
+        append("var hw=(b.right-b.left)/2,hh=(b.bottom-b.top)/2;var ex=Math.abs(dx)>0.01?hw/Math.abs(dx):1e9;var ey=Math.abs(dy)>0.01?hh/Math.abs(dy):1e9;")
+        append("var t=Math.min(ex,ey);return {x:cx+dx*t,y:cy+dy*t};}")
+        append("function connPaths(x1,y1,x2,y2,r,arrow){var dx=x2-x1,dy=y2-y1,len=Math.sqrt(dx*dx+dy*dy);if(len<1)return null;")
+        append("var nx=-dy/len,ny=dx/len;var bend=(r()-0.5)*Math.min(len,30)*0.10;var cx=(x1+x2)/2+nx*bend,cy=(y1+y2)/2+ny*bend;")
+        append("var main='M'+x1.toFixed(1)+' '+y1.toFixed(1)+' Q'+cx.toFixed(1)+' '+cy.toFixed(1)+' '+x2.toFixed(1)+' '+y2.toFixed(1);var head='';")
+        append("if(arrow){var ang=Math.atan2(y2-cy,x2-cx);var hl=8.4,w=0.52;")
+        append("var ax=x2-hl*Math.cos(ang-w),ay=y2-hl*Math.sin(ang-w);var bx2=x2-hl*Math.cos(ang+w),by2=y2-hl*Math.sin(ang+w);")
+        append("head='M'+ax.toFixed(1)+' '+ay.toFixed(1)+' L'+x2.toFixed(1)+' '+y2.toFixed(1)+' L'+bx2.toFixed(1)+' '+by2.toFixed(1);}")
+        append("return {main:main,head:head};}")
         append("function mkSvg(x,y,w,h){var s=document.createElementNS(NS,'svg');s.setAttribute('class','mk');")
         append("s.style.left=x+'px';s.style.top=y+'px';s.style.width=w+'px';s.style.height=h+'px';return s;}")
         append("function addPath(svg,d,stroke,sw,op,fill,role){var p=document.createElementNS(NS,'path');p.setAttribute('d',d);")
@@ -426,21 +466,53 @@ object LatexHtml {
                 val sb = StringBuilder(firstRest)
                 var j = i + 1
                 var closed = false
+                var closeIdx = -1
                 while (j < lines.size) {
                     val l = lines[j]
                     val idx = l.indexOf(closeTag)
                     if (idx >= 0) {
-                        sb.append('\n').append(l.substring(0, idx))
                         closed = true
-                        j++
+                        closeIdx = idx
                         break
                     } else {
-                        sb.append('\n').append(l)
                         j++
                     }
                 }
-                appendDisplay(out, sb.toString().trim())
-                i = if (closed) j else j
+                if (closed) {
+                    for (k in (i + 1) until j) sb.append('\n').append(lines[k])
+                    sb.append('\n').append(lines[j].substring(0, closeIdx))
+                    appendDisplay(out, sb.toString().trim())
+                    i = j + 1
+                } else {
+                    // 0.4.64：模型漏写闭合 $$ 时只把首行剩余内容当公式，后续行继续按正文解析，
+                    // 不再把整段讲解吞进一个渲染失败的公式块
+                    if (firstRest.isNotBlank()) appendDisplay(out, firstRest.trim())
+                    i++
+                }
+                continue
+            }
+
+            // 0.4.70：Markdown 表格——| 表头 | … | + | --- | --- | 分隔行 + 数据行，渲染为真实表格
+            if (trimmed.startsWith("|") && i + 1 < lines.size && isTableSeparator(lines[i + 1].trim())) {
+                val headerCells = splitTableRow(trimmed)
+                val bodyRows = ArrayList<List<String>>()
+                var j = i + 2
+                while (j < lines.size && lines[j].trim().startsWith("|")) {
+                    bodyRows += splitTableRow(lines[j].trim())
+                    j++
+                }
+                if (headerCells.isNotEmpty()) {
+                    out.append("<table class=\"tbl\"><thead><tr>")
+                    headerCells.forEach { out.append("<th>").append(inlineHtml(it)).append("</th>") }
+                    out.append("</tr></thead><tbody>")
+                    bodyRows.forEach { row ->
+                        out.append("<tr>")
+                        row.forEach { cell -> out.append("<td>").append(inlineHtml(cell)).append("</td>") }
+                        out.append("</tr>")
+                    }
+                    out.append("</tbody></table>")
+                }
+                i = j
                 continue
             }
 
@@ -469,6 +541,18 @@ object LatexHtml {
         return out.toString()
     }
 
+    /** 0.4.70：Markdown 表格分隔行（| --- | :---: | ---: |，至少含一个 - 与一个 |） */
+    internal fun isTableSeparator(line: String): Boolean {
+        if (line.isEmpty() || !line.contains('-') || !line.contains('|')) return false
+        return line.all { it == '|' || it == '-' || it == ':' || it == ' ' }
+    }
+
+    /** 0.4.70：拆一行 Markdown 表格单元格 */
+    internal fun splitTableRow(line: String): List<String> {
+        val s = line.trim().trim('|')
+        return s.split('|').map { it.trim() }
+    }
+
     private fun appendDisplay(out: StringBuilder, tex: String) {
         if (tex.isEmpty()) return
         out.append("<div class=\"display\" data-display=\"1\" data-tex=\"")
@@ -493,7 +577,9 @@ object LatexHtml {
                 val end = line.indexOf('$', i + 1)
                 if (end > i + 1) {
                     val tex = line.substring(i + 1, end).trim()
-                    if (tex.isNotEmpty()) {
+                    // 0.4.65：显式定界里是纯中文/标点（如 $当x=2$时）时按普通文本输出，
+                    // 否则 KaTeX 报 Unknown character 渲染成红码；含 \text{中文} 的仍走公式
+                    if (tex.isNotEmpty() && (!hasPlainCjk(tex) || tex.contains("\\text"))) {
                         flushPlain()
                         out.append("<span class=\"im\" data-tex=\"").append(escapeAttr(tex)).append("\"></span>")
                         i = end + 1
@@ -506,7 +592,7 @@ object LatexHtml {
                 val end = line.indexOf("\\)", i + 2)
                 if (end > i + 2) {
                     val tex = line.substring(i + 2, end).trim()
-                    if (tex.isNotEmpty()) {
+                    if (tex.isNotEmpty() && (!hasPlainCjk(tex) || tex.contains("\\text"))) {
                         flushPlain()
                         out.append("<span class=\"im\" data-tex=\"").append(escapeAttr(tex)).append("\"></span>")
                         i = end + 2

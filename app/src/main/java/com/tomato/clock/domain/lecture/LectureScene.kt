@@ -97,7 +97,9 @@ data class LectureMark(
     val style: String = "wavy",
     val text: String = "",
     val note: String = "",
-    val target: String = "line"
+    val target: String = "line",
+    /** 0.4.70：连线/箭头（style=line/arrow）的终点原文片段；从 text 指向 to */
+    val to: String = ""
 )
 
 @Serializable
@@ -126,6 +128,76 @@ data class LectureScene(
         get() = dim >= 3 || points.any { it.z != 0.0 }
 }
 
+/**
+ * 0.4.70：板书版式拆分——公式框只放纯公式，非公式的解题过程文字在公式框外渲染。
+ * 规则：
+ *  - step.formula 直接进公式列表；
+ *  - board 里的独立公式块（$$…$$ / 单行 $…$ / 纯 LaTeX 命令行）抽进公式列表；
+ *  - 其余行（标题、列表、句子、表格等解题过程）按原文保留为正文，公式框外渲染。
+ */
+object LectureBoardLayout {
+    private val PURE_DISPLAY = Regex("""^\$\$(.+)\$\$$""")
+    private val PURE_INLINE = Regex("""^\$(?!\$)([^$\n]+)\$$""")
+    private val PURE_LATEX = Regex("""^\\[A-Za-z].*$""")
+    private val CJK = Regex("""[\u4e00-\u9fff]""")
+
+    fun split(stepFormula: String, board: String): Pair<List<String>, String> {
+        val formulas = ArrayList<String>()
+        if (stepFormula.isNotBlank()) formulas += stepFormula.trim()
+        val lines = board.replace("\r\n", "\n").split('\n')
+        val prose = ArrayList<String>()
+        var i = 0
+        while (i < lines.size) {
+            val t = lines[i].trim()
+            if (t.isEmpty()) {
+                prose += ""
+                i++
+                continue
+            }
+            // 多行 $$ … $$ 块
+            if (t.startsWith("$$") && !(t.length > 2 && t.endsWith("$$"))) {
+                val close = (i + 1 until lines.size).firstOrNull { lines[it].contains("$$") }
+                if (close != null) {
+                    val body = buildString {
+                        append(t.removePrefix("$$"))
+                        for (k in i + 1 until close) append('\n').append(lines[k])
+                        append('\n').append(lines[close].substringBefore("$$"))
+                    }.trim()
+                    if (body.isNotEmpty()) formulas += body
+                    i = close + 1
+                    continue
+                }
+            }
+            val inline = PURE_INLINE.matchEntire(t)
+            val display = PURE_DISPLAY.matchEntire(t)
+            when {
+                display != null -> {
+                    formulas += display.groupValues[1].trim()
+                    i++
+                }
+                inline != null -> {
+                    formulas += inline.groupValues[1].trim()
+                    i++
+                }
+                PURE_LATEX.matches(t) && !CJK.containsMatchIn(t) && !t.contains("|") -> {
+                    formulas += t
+                    i++
+                }
+                else -> {
+                    prose += lines[i]
+                    i++
+                }
+            }
+        }
+        val unique = formulas.filter { it.isNotBlank() }.distinctBy { it.replace(Regex("\\s+"), "") }
+        return unique to prose.joinToString("\n").trim()
+    }
+
+    /** 把多条纯公式拼成可直接交给 KaTeX 的块级公式 Markdown。 */
+    fun formulasMarkdown(formulas: List<String>): String =
+        formulas.joinToString("\n") { "$$" + it.trim().removeSurrounding("$$").trim() + "$$" }
+}
+
 /** 函数题的可调参数：前端生成滑块，拖动即重算图像与数据卡片 */
 @Serializable
 data class LectureParam(
@@ -135,7 +207,12 @@ data class LectureParam(
     val max: Double = 5.0,
     val step: Double = 0.5
 ) {
-    fun clamp(v: Double): Double = v.coerceIn(min, max)
+    fun clamp(v: Double): Double {
+        // 模型可能输出 min>max 的非法区间，直接 coerceIn 会抛 IllegalArgumentException 崩溃；这里容错交换
+        val lo = kotlin.math.min(min, max)
+        val hi = kotlin.math.max(min, max)
+        return v.coerceIn(lo, hi)
+    }
 
     /** 吸附到 step，避免拖动出现 2.5000001 这种尾巴 */
     fun snap(v: Double): Double {

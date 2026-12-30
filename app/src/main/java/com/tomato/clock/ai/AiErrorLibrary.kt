@@ -82,10 +82,24 @@ class AiErrorLibrary(
 
     private fun saveLocked() {
         val f = file ?: return
-        runCatching {
-            f.parentFile?.mkdirs()
-            f.writeText(entries.values.joinToString("\n") { json.encodeToString(it) })
+        // 0.4.65：落盘（序列化 + 写文件）移到后台单线程执行——写按序排队、最后快照生效，
+        // record/promptHints 在主线程只操作内存，生成期间不再反复同步写整库文件
+        val snapshot = entries.values.toList()
+        ioExecutor.execute {
+            runCatching {
+                f.parentFile?.mkdirs()
+                f.writeText(snapshot.joinToString("\n") { json.encodeToString(it) })
+            }
         }
+    }
+
+    private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "AiErrorLibrary-IO").apply { isDaemon = true }
+    }
+
+    /** 0.4.65：等待排队中的落盘写全部完成（测试与进程退出前调用）。 */
+    fun flush() {
+        runCatching { ioExecutor.submit({}).get() }
     }
 
     /** 单个条目的时间衰减权重：90 天半衰期，越久未命中权重越低。 */
@@ -113,6 +127,7 @@ class AiErrorLibrary(
         model: String = ""
     ) {
         if (task.isBlank() || key.isBlank()) return
+        val model = normalizeModel(model)
         val count: Int
         synchronized(this) {
             ensureLoaded()
@@ -176,21 +191,27 @@ class AiErrorLibrary(
         }
     }
 
+    /** 0.4.64：哨兵模型名（auto / 「自动选择模型」）不落库、不参与已修复判定——它不是真实模型。 */
+    private fun normalizeModel(model: String): String =
+        model.trim().takeUnless { it.isBlank() || it.equals("自动选择模型", ignoreCase = true) }.orEmpty()
+
     /**
      * 某任务的历史易错提醒（按衰减权重、最近时间排序）；
      * 错误库积累到一定量后，额外附带「高频易错字段·主动预防」段落。无内容返回空串。
      */
     fun promptHints(task: String, model: String = "", max: Int = 4): String {
         val nowMs = now()
+        val realModel = normalizeModel(model)
         return synchronized(this) {
             ensureLoaded()
             var mutated = false
             // 0.4.62：模型升级后连续注入仍未复发 → 标记已修复，不再前置拦截
-            if (model.isNotBlank()) {
+            // 0.4.64：只有拿到真实模型名才做已修复判定；auto（哨兵名）不再把历史条目误标为已修复
+            if (realModel.isNotBlank()) {
                 entries.keys.toList().forEach { id ->
                     val e = entries[id] ?: return@forEach
                     if (e.task != task || e.repaired) return@forEach
-                    if (e.model.isNotBlank() && !e.model.equals(model, ignoreCase = true)) {
+                    if (e.model.isNotBlank() && !e.model.equals(realModel, ignoreCase = true)) {
                         val streak = e.missStreak + 1
                         entries[id] = if (streak >= REPAIR_CONFIRM_RUNS) {
                             e.copy(missStreak = streak, repaired = true)
@@ -285,7 +306,11 @@ class AiErrorLibrary(
             entries.clear()
             loaded = true
             val f = file
-            if (f != null && f.exists()) runCatching { f.delete() }
+            if (f != null) {
+                // 0.4.65：先等挂起的后台落盘写完成再删文件，避免队列里的旧快照把文件复活
+                flush()
+                if (f.exists()) runCatching { f.delete() }
+            }
         }
     }
 

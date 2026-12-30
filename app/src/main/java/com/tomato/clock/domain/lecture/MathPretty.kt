@@ -24,8 +24,9 @@ object MathPretty {
         '0' to '₀', '1' to '₁', '2' to '₂', '3' to '₃', '4' to '₄',
         '5' to '₅', '6' to '₆', '7' to '₇', '8' to '₈', '9' to '₉',
         '+' to '₊', '-' to '₋', 'n' to 'ₙ', 'i' to 'ᵢ', 'x' to 'ₓ',
-        'a' to 'ₐ', 'b' to 'ᵦ', 'k' to 'ₖ', 'm' to 'ₘ'
+        'a' to 'ₐ', 'k' to 'ₖ', 'm' to 'ₘ'
     )
+    // 0.4.65：Unicode 没有拉丁下标 b，此前映射成希腊 β（aᵦ）会扭曲数学含义，改为保留原字符
 
     private val COMMANDS = mapOf(
         "cdot" to "·", "times" to "×", "div" to "÷", "pm" to "±", "mp" to "∓",

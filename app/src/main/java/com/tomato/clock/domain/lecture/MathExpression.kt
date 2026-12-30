@@ -126,10 +126,10 @@ object MathExpression {
 
     /** 已知名字按长度倒序，支持 2x / 2pi / xsin(x) 这类连写拆分。 */
     private val NAMES: List<String> = listOf(
-        "sqrt", "sin", "cos", "tan", "log", "abs", "exp", "ln", "lg", "pi", "e", "x"
+        "sqrt", "sin", "cos", "tan", "cot", "sec", "csc", "log", "abs", "exp", "ln", "lg", "pi", "e", "x"
     ).sortedByDescending { it.length }
 
-    private val FUNCTIONS = setOf("sqrt", "abs", "sin", "cos", "tan", "log", "ln", "lg", "exp")
+    private val FUNCTIONS = setOf("sqrt", "abs", "sin", "cos", "tan", "cot", "sec", "csc", "log", "ln", "lg", "exp")
 
     private fun tokenize(src: String): List<Token> {
         val out = ArrayList<Token>()
@@ -331,6 +331,10 @@ object MathExpression {
                 "sin" -> if (args.size == 1) sin(a) else null
                 "cos" -> if (args.size == 1) cos(a) else null
                 "tan" -> if (args.size == 1) tan(a) else null
+                // 0.4.65：补齐余切/正割/余割——缺失时含它们的函数题会静默丢图像与数据卡
+                "cot" -> if (args.size == 1) { val s = sin(a); if (s == 0.0) null else cos(a) / s } else null
+                "sec" -> if (args.size == 1) { val c = cos(a); if (c == 0.0) null else 1.0 / c } else null
+                "csc" -> if (args.size == 1) { val s = sin(a); if (s == 0.0) null else 1.0 / s } else null
                 "ln" -> if (args.size == 1) ln(a) else null
                 "lg" -> if (args.size == 1) log10(a) else null
                 "exp" -> if (args.size == 1) exp(a) else null

@@ -16,6 +16,18 @@ class BudgetCalcTest {
         assertEquals(10000L, BudgetCalc.parseYuanToCents("100"))
     }
 
+    /** 0.4.68（E-231）回归：toDouble()*100 浮点截断会让这些金额少记 1 分 */
+    @Test
+    fun parseYuanNoFloatTruncation() {
+        assertEquals(435L, BudgetCalc.parseYuanToCents("4.35"))
+        assertEquals(205L, BudgetCalc.parseYuanToCents("2.05"))
+        assertEquals(29L, BudgetCalc.parseYuanToCents("0.29"))
+        assertEquals(886L, BudgetCalc.parseYuanToCents("8.86"))
+        assertEquals(168601L, BudgetCalc.parseYuanToCents("1686.01"))
+        assertEquals(10L, BudgetCalc.parseYuanToCents("0.1"))
+        assertEquals(1L, BudgetCalc.parseYuanToCents("0.01"))
+    }
+
     @Test
     fun parseYuanInvalid() {
         assertNull(BudgetCalc.parseYuanToCents("12.345"))

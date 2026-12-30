@@ -110,8 +110,10 @@ class BackupManager(
                 val chunk = dao.contentSlice(meta.id, start, WORKSPACE_BACKUP_CHUNK) ?: break
                 if (chunk.isEmpty()) break
                 full.append(chunk)
-                if (chunk.length < WORKSPACE_BACKUP_CHUNK) break
-                start += chunk.length
+                // 0.4.70：SQL 偏移按码点计数，含增补字符时不能用 UTF-16 length 推进/判尾
+                val codePoints = chunk.codePointCount(0, chunk.length)
+                if (codePoints < WORKSPACE_BACKUP_CHUNK) break
+                start += codePoints
             }
             BackupMapper.toDto(meta.copy(content = full.toString()))
         }

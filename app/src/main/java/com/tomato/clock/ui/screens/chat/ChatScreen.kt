@@ -119,6 +119,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tomato.clock.ai.AiResult
 import com.tomato.clock.data.db.ChatMessageEntity
+import com.tomato.clock.data.db.TodoEntity
 import com.tomato.clock.data.db.WorkspaceDocEntity
 import com.tomato.clock.data.db.WORKSPACE_DOC_DIALOG_CHARS
 import com.tomato.clock.data.repository.ChatScope
@@ -416,6 +417,41 @@ fun ChatScreen(
     ) { granted ->
         if (granted) launchChatCamera()
         else attachNotice = "未授予相机权限，可在系统设置里允许后重试，或改用「选择文件」上传"
+    }
+
+    // 0.4.67：手动引用其他待办 todospace 的文件——拷贝一份到当前待办空间（kind=reference，来源标注在 sourceName）
+    var showReferencePicker by remember { mutableStateOf(false) }
+    var referenceBusy by remember { mutableStateOf(false) }
+    suspend fun importReferenceSource(doc: WorkspaceDocEntity) {
+        if (referenceBusy) return
+        referenceBusy = true
+        try {
+            val repo = container.workspaceRepository
+            val fromTodo = allTodos.firstOrNull { it.id == doc.todoId }
+            val fromLabel = "引用自 #${doc.todoId}《${fromTodo?.title ?: "其他待办"}》"
+            val target = container.pomodoroContainer.todoRepository.get(scopeId)
+            // 0.4.70：整篇拷贝、按源文档 id 判重、记录来源链接全部收口到仓储，UI 不再各拼一套
+            val result = repo.copyReferenceToTodo(
+                sourceDocId = doc.id, targetTodoId = scopeId,
+                targetGoalId = target?.goalId, targetSubject = target?.subject.orEmpty(),
+                sourceLabel = fromLabel, now = System.currentTimeMillis()
+            )
+            showReferencePicker = false
+            when (result) {
+                is com.tomato.clock.data.repository.ReferenceCopyResult.Ok -> {
+                    attachNotice = "已引用《${doc.title}》（来自待办：${fromTodo?.title ?: "#${doc.todoId}"}，共 ${result.chars} 字）"
+                    spaceOpen = true
+                }
+                is com.tomato.clock.data.repository.ReferenceCopyResult.Duplicate ->
+                    attachNotice = "《${doc.title}》已在当前待办空间，无需重复引用"
+                com.tomato.clock.data.repository.ReferenceCopyResult.SourceMissing ->
+                    attachNotice = "源文件不存在或已被删除，无法引用"
+            }
+        } catch (e: Exception) {
+            attachNotice = "引用失败：${e.message ?: "未知错误"}"
+        } finally {
+            referenceBusy = false
+        }
     }
 
     // 回退用户消息：VM 把原文交回 pendingEditText → 填回输入框并聚焦，供修改后重新发送
@@ -854,6 +890,7 @@ fun ChatScreen(
                 docs = spaceDocs,
                 importProgress = importProgress,
                 importFileName = importFileName,
+                onImportReference = if (scopeType == ChatScope.TODO) ({ showReferencePicker = true }) else null,
                 onClose = { spaceOpen = false },
                 onOpenDoc = { spaceOpen = false; spaceDoc = it }
             )
@@ -870,7 +907,14 @@ fun ChatScreen(
             onDismissRequest = { showAttachChooser = false },
             title = { Text("添加资料") },
             text = {
-                Text("拍照生成照片资料，或从文件中选择文档 / 图片，解析后加入当前待办空间。")
+                Column {
+                    Text("拍照生成照片资料，或从文件中选择文档 / 图片，解析后加入当前待办空间。")
+                    Spacer(Modifier.height(6.dp))
+                    androidx.compose.material3.TextButton(onClick = {
+                        showAttachChooser = false
+                        showReferencePicker = true
+                    }) { Text("引用其他待办的文件") }
+                }
             },
             confirmButton = {
                 androidx.compose.material3.TextButton(onClick = {
@@ -890,6 +934,18 @@ fun ChatScreen(
                     documentPicker.launch(arrayOf("*/*"))
                 }) { Text("选择文件") }
             }
+        )
+    }
+
+    // 0.4.67：两级选择——先选来源待办，再选该待办 todospace 里的文件，拷贝引用到当前待办空间
+    if (showReferencePicker) {
+        ReferencePickerDialog(
+            todos = allTodos,
+            docs = workspaceDocs,
+            currentTodoId = scopeId,
+            busy = referenceBusy,
+            onDismiss = { showReferencePicker = false },
+            onPick = { doc -> attachScope.launch { importReferenceSource(doc) } }
         )
     }
 
@@ -2050,6 +2106,8 @@ private fun SpaceDrawer(
     docs: List<WorkspaceDocEntity>,
     importProgress: WorkspaceParseProgress? = null,
     importFileName: String = "",
+    /** 0.4.67：待办空间提供「引用其他待办文件」入口（仅 TODO scope 传入） */
+    onImportReference: (() -> Unit)? = null,
     onClose: () -> Unit,
     onOpenDoc: (WorkspaceDocEntity) -> Unit
 ) {
@@ -2077,6 +2135,10 @@ private fun SpaceDrawer(
                         Column(Modifier.weight(1f)) {
                             Text(title, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold, fontSize = 18.sp, color = p.text)
                             Text("共 ${docs.size} 份 · 上传资料与生成文件", fontSize = 11.sp, color = p.muted)
+                        }
+                        if (onImportReference != null) {
+                            GlassPillButton(text = "引用", onClick = onImportReference)
+                            Spacer(Modifier.width(6.dp))
                         }
                         GlassPillButton(text = "收起", onClick = onClose)
                     }
@@ -2108,6 +2170,7 @@ private fun SpaceDrawer(
                                                     "summary" -> "完成总结"
                                                     "photo" -> "照片笔记"
                                                     "sleep" -> "睡眠分析"
+                                                    "reference" -> "引用"
                                                     else -> "资料"
                                                 },
                                                 kind = if (doc.kind == "summary") InkToneKind.Success else InkToneKind.Info
@@ -2120,6 +2183,13 @@ private fun SpaceDrawer(
                                             )
                                         }
                                         Spacer(Modifier.height(4.dp))
+                                        if (doc.kind == "reference" && doc.sourceName.isNotBlank()) {
+                                            Text(
+                                                doc.sourceName, fontSize = 10.5.sp, lineHeight = 16.sp,
+                                                color = p.accent, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                            )
+                                            Spacer(Modifier.height(2.dp))
+                                        }
                                         Text(
                                             doc.content.replace("\n", " ").take(90),
                                             fontSize = 11.5.sp, lineHeight = 18.sp, color = p.muted,
@@ -2184,6 +2254,93 @@ private fun SpaceImportProgressCard(progress: WorkspaceParseProgress, fileName: 
 @Composable
 private fun SpaceDocDialog(doc: WorkspaceDocEntity, onDismiss: () -> Unit) {
     WorkspaceDocDialog(doc = doc, onDismiss = onDismiss, onSaved = {})
+}
+
+/**
+ * 0.4.67 引用其他待办的文件：两级选择（先选来源待办 → 再选该待办 todospace 里的文件）。
+ * 只列 kind != "summary" 的资料/笔记；确认后由调用方拷贝为 kind=reference 的新文档。
+ */
+@Composable
+private fun ReferencePickerDialog(
+    todos: List<TodoEntity>,
+    docs: List<WorkspaceDocEntity>,
+    currentTodoId: Long,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onPick: (WorkspaceDocEntity) -> Unit
+) {
+    var pickedTodoId by remember { mutableStateOf<Long?>(null) }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (pickedTodoId == null) "引用其他待办的文件" else "选择要引用的文件") },
+        text = {
+            if (busy) {
+                Text("正在复制到当前待办空间…")
+            } else if (pickedTodoId == null) {
+                val candidates = todos.filter { t ->
+                    t.id != currentTodoId && docs.any { it.todoId == t.id && it.kind != "summary" }
+                }
+                if (candidates.isEmpty()) {
+                    Text("其他待办还没有可引用的文件。先在对应待办的对话里上传资料，再来引用。")
+                } else {
+                    Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                        candidates.forEach { t ->
+                            val n = docs.count { it.todoId == t.id && it.kind != "summary" }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                    .clickable { pickedTodoId = t.id }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    "${t.title}",
+                                    fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(" $n 份文件", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
+            } else {
+                val files = docs.filter { it.todoId == pickedTodoId && it.kind != "summary" }
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    Text(
+                        "← 返回待办列表", fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.clip(RoundedCornerShape(10.dp))
+                            .clickable { pickedTodoId = null }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    files.forEach { d ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                                .clickable { onPick(d) }
+                                .padding(horizontal = 8.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            GlassTag(
+                                text = if (d.kind == "photo") "照片" else "资料",
+                                kind = InkToneKind.Info
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                d.title, fontSize = 14.sp, color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 /** 输入舱「上传资料」按钮的进度文案：只显示阶段，不把整段报错挤进按钮。 */
 private fun attachLabel(p: WorkspaceParseProgress?): String = when (p?.stage) {

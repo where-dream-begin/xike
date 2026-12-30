@@ -25,6 +25,8 @@ data class WorkspaceDocEntity(
     val content: String,
     val tags: String = "",
     val sourceName: String = "",
+    /** 0.4.70：跨待办引用副本指向源文档 id（0 = 非引用）；源文档编辑时按它同步副本内容 */
+    val refDocId: Long = 0,
     val createdAt: Long,
     val updatedAt: Long
 )
@@ -47,35 +49,43 @@ data class WorkspaceDocLength(val id: Long, val len: Int)
 interface WorkspaceDao {
     // —— 列表查询：substr 预览，永不整行读取 ——
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs ORDER BY updatedAt DESC, id DESC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs ORDER BY updatedAt DESC, id DESC")
     fun observeAll(): Flow<List<WorkspaceDocEntity>>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE subject = :subject ORDER BY updatedAt DESC, id DESC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE subject = :subject ORDER BY updatedAt DESC, id DESC")
     fun observeBySubject(subject: String): Flow<List<WorkspaceDocEntity>>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE todoId = :todoId ORDER BY createdAt ASC, id ASC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE todoId = :todoId ORDER BY createdAt ASC, id ASC")
     fun observeByTodo(todoId: Long): Flow<List<WorkspaceDocEntity>>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE todoId = :todoId ORDER BY createdAt ASC, id ASC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE todoId = :todoId ORDER BY createdAt ASC, id ASC")
     suspend fun getByTodo(todoId: Long): List<WorkspaceDocEntity>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE subject = :subject ORDER BY updatedAt DESC, id DESC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE subject = :subject ORDER BY updatedAt DESC, id DESC")
     suspend fun getBySubject(subject: String): List<WorkspaceDocEntity>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs ORDER BY updatedAt DESC, id DESC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs ORDER BY updatedAt DESC, id DESC")
     suspend fun getAll(): List<WorkspaceDocEntity>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE kind = 'summary' ORDER BY updatedAt DESC, id DESC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE kind = 'summary' ORDER BY updatedAt DESC, id DESC")
     suspend fun getSummaries(): List<WorkspaceDocEntity>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE kind != 'summary' ORDER BY updatedAt DESC, id DESC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE kind != 'summary' ORDER BY updatedAt DESC, id DESC")
     suspend fun getSources(): List<WorkspaceDocEntity>
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE kind = 'summary' AND todoId = :todoId ORDER BY id DESC LIMIT 1")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE kind = 'summary' AND todoId = :todoId ORDER BY id DESC LIMIT 1")
     suspend fun getSummaryForTodo(todoId: Long): WorkspaceDocEntity?
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs WHERE id = :id")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, substr(content, 1, 4000) AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs WHERE id = :id")
     suspend fun getById(id: Long): WorkspaceDocEntity?
+
+    /** 0.4.70：目标待办下是否已引用过同一份源文档（按 refDocId 判重，比来源文案更可靠） */
+    @Query("SELECT id FROM workspace_docs WHERE kind = 'reference' AND todoId = :todoId AND refDocId = :refDocId LIMIT 1")
+    suspend fun findReferenceCopy(todoId: Long, refDocId: Long): Long?
+
+    /** 0.4.70：源文档被编辑后，把新标题/正文/标签同步到所有引用副本，消除模块间内容割裂 */
+    @Query("UPDATE workspace_docs SET title = :title, content = :content, tags = :tags, updatedAt = :now WHERE kind = 'reference' AND refDocId = :sourceId")
+    suspend fun syncReferenceCopies(sourceId: Long, title: String, content: String, tags: String, now: Long): Int
 
     // —— 全文读取：SQL 侧切片，返回值本身就是一小段，不受 CursorWindow 限制 ——
 
@@ -112,7 +122,7 @@ interface WorkspaceDao {
 
     // —— 0.4.18 备份：元数据列表（不带正文，避免超大文档触发 CursorWindow 限制），正文按切片读取 ——
 
-    @Query("SELECT id, kind, todoId, goalId, subject, title, '' AS content, tags, sourceName, createdAt, updatedAt FROM workspace_docs ORDER BY id ASC")
+    @Query("SELECT id, kind, todoId, goalId, subject, title, '' AS content, tags, sourceName, refDocId, createdAt, updatedAt FROM workspace_docs ORDER BY id ASC")
     suspend fun getAllMetaForBackup(): List<WorkspaceDocEntity>
 
     @Query("DELETE FROM workspace_docs")

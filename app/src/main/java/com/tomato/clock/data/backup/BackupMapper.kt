@@ -93,11 +93,11 @@ object BackupMapper {
     fun toEntity(dto: BackupWorkspaceDocDto) = WorkspaceDocEntity(
         id = dto.id, kind = dto.kind, todoId = dto.todoId, goalId = dto.goalId, subject = dto.subject,
         title = dto.title, content = dto.content, tags = dto.tags, sourceName = dto.sourceName,
-        createdAt = dto.createdAt, updatedAt = dto.updatedAt
+        refDocId = dto.refDocId, createdAt = dto.createdAt, updatedAt = dto.updatedAt
     )
     fun toDto(e: WorkspaceDocEntity) = BackupWorkspaceDocDto(
         e.id, e.kind, e.todoId, e.goalId, e.subject, e.title, e.content, e.tags,
-        e.sourceName, e.createdAt, e.updatedAt
+        e.sourceName, e.createdAt, e.updatedAt, e.refDocId
     )
 
     fun toEntity(dto: BackupGoalPlanDto) = GoalPlanEntity(

@@ -1158,3 +1158,138 @@ easoningTokens；全量单测 515/515 通过。
 
 ## E-212：复盘像问卷、只输出文字、不能反哺下次规划（已解决）
 - **解决**：`ReviewCoach` 按四类场景（顺利完成 / 完成但拖延 / 今天未完成 / 连续多次失败）做「观察 → 1 个关键问题 → 回答后 1 个追问 → 可执行建议」的教练式两轮；复盘结束生成行动规则并通过 `ActionRuleStore` 写入长期记忆 `ai_memories`，`TodoAiAssistant` 与 `ContextAssembler` 在下次 AI 规划待办前读取并注入【历史复盘行动规则】。
+
+## E-213：函数图像参数滑块 min>max 时点滑块直接崩溃（P0，已解决）
+- **现象**（0.4.64 体检发现）：模型输出的参数 JSON 可能给出 `min > max` 的非法区间，用户点击/拖动滑块即 `IllegalArgumentException` 崩溃。
+- **原因**：`LectureParam.clamp` 直接 `v.coerceIn(min, max)`，`coerceIn` 要求下界≤上界；序列化无区间校验。
+- **解决**：`clamp` 内取 `min(min,max)/max(min,max)` 容错交换，非法区间不再崩溃。
+
+## E-214：取消读题后旧读题任务「复活」劫持页面、并发时串题（已解决）
+- **现象**（0.4.64 体检发现）：读题进行中点「取消」→ 1~3 秒后页面自行跳到题干确认页或错误页；取消后立刻发纯文字题则可能「A 题题干 + B 题大纲」串题，且新任务「已用时」计时器被旧任务冻结。
+- **原因**：`LectureViewModel.run()/reset()` 只取消 `runJob` 不取消 `readJob`；readJob 完成回调直接写 `phase=CONFIRM/ERROR` 无 token 门控，还会无条件 `stopTicker()`。
+- **解决**：`run()/reset()` 补 `readJob?.cancel()`；readJob 完成回调与事件回调均按 `runToken` 门控，过期结果整体丢弃（不写状态、不停新计时器）。
+
+## E-215：板书/原题/换我来讲里的超宽公式被裁掉且无法滑动（已解决）
+- **现象**（0.4.64 体检发现）：0.4.60 只给「重点公式卡」开了横向滑动，`step.board`、原题题干、追问板书里的超宽公式仍被裁切（WebView 吞触摸、外层又无横向滚动容器）。
+- **解决**：`LatexHtml.page` 新增 `wrapWidthPx` 混合模式（文本段落按容器宽 `max-width` 折行、仅块级公式不折行撑开自然宽度），`LatexMathText` 新增 `wrapText` 参数，板书/原题/追问板书三处启用——文本排版不变，超宽公式可左右滑动看全。
+
+## E-216：模型漏写闭合 `$$` 时后续整段讲解被吞进公式（已解决）
+- **现象**（0.4.64 体检发现）：模型输出 `$$` 开头但未闭合（LLM 常见）时，剩余所有行被拼进一个 `data-tex`，KaTeX 报错 → 讲解整段显示红码/空白。
+- **原因**：`LatexHtml` 的块级公式扫描在未找到闭合标记时也把剩余行全部消费（`i = if (closed) j else j` 两分支相同）。
+- **解决**：未闭合时只把首行剩余内容按公式渲染，后续行继续按正文解析，讲解不再整段丢失。
+
+## E-217：播放体验四连——强拉回看、旋转重播、TTS 掐尾音、合成无提示（已解决）
+- **现象**（0.4.64 体检发现）：① 讲解中上滑回看前文，几秒内被自动跟随强拉回当前行；② 旋转屏幕/返回再进课程一律从头播放；③ 系统 TTS 降级路径下长句尾音被下一句 `QUEUE_FLUSH` 掐断丢词；④ 云 TTS 缓存未命中时画面静止最长 15 秒无任何提示，像死机。
+- **解决**：① 监听 `DragInteraction.Start`，用户拖动后 5 秒内暂停自动跟随，下一次推进自然接上；② 播放核心状态 `cursor/typed/playing/boardReady/spokenCursor/waitingMore` 改 `rememberSaveable`，旋转/重进不再从零开始；③ `LectureTts.speak` 改 `QUEUE_ADD` 排队（用户暂停/重播前 UI 已 `stop()` 清队，安全）；④ 合成期间底部显示「语音合成中…」提示。
+
+## E-218：错误库把「自动选择模型」当真实模型名，「已修复」淘汰机制失效（已解决）
+- **现象**（0.4.64 体检发现）：auto 模式下 modelLabel 是哨兵文案「自动选择模型」，`promptHints` 对 model 不匹配的条目累加 `missStreak`，两轮就把历史易错提示误标 `repaired` 不再注入——同类错误反复出现、重试变多；反向地真实模型的条目被 auto 运行冲掉修复计数。
+- **解决**：`AiErrorLibrary.normalizeModel` 把哨兵名/空名归一为空：入库不落哨兵名（保留原模型归属），提示注入只在拿到真实模型名时才做「已修复」判定。
+
+## E-219：公式切换沿用旧容器高度白闪跳变 + OCR 45s 超时误报裸 timeout（已解决）
+- **现象**（0.4.64 体检发现）：① 讲解推进切换公式时容器沿用上一步高度，加载期间出现旧尺寸空白，随后 80/300/700ms 多次高度上报导致连续重排抖动；② 慢视觉模型读 2048px 题图常超过 45 秒，超时后用户只看到「OCR 请求失败：timeout」。
+- **解决**：① `heightDp/widthPx` 改按 `html` 重置，切换内容即清零重报，不再沿用旧尺寸；② OCR 读超时放宽到 120 秒，`SocketTimeoutException` 映射为可行动提示（重试一次或换更快的 OCR 模型）。
+
+## E-220：快速双击「开始讲题」并发两条流水线重复计费；复算校验提前失败不回收（已解决）
+- **现象**（0.4.65 体检发现）：① 输入页快速双击会并发两条流水线（第二次只是取消第一次，OCR/模型请求已发出照常计费）；② 后台复算校验在备课/续写提前失败时不回收，「从断点继续」重试时校验模型重复调用。
+- **解决**：① `run()/prepareRead()` 增加 `phase == RUNNING` 重入守卫；② 三个 `return fail` 分支前 `verifyJob?.cancel()` 并清空引用。
+
+## E-221：单阶段重试风暴——多层重试相乘、无全局熔断，最坏一次讲题 20+ 次模型调用（已解决）
+- **现象**（0.4.65 体检发现）：流式回退 × 纯文本回退 × 错误反馈重试×2 × 外层 attempt×2 是相乘关系，模型对某 prompt 系统性输出坏 JSON 时 outline 单阶段最坏约 9 次调用、整题最坏约 25 次，token 全量重复计费。
+- **解决**：`LecturePipeline` 新增每次讲题 20 次的模型调用预算（`run()/readQuestionOnly` 开始时清零），`requestJson`/`requestJsonStreaming` 的每次调用前检查预算、调用后计数，超预算直接返回熔断提示不再继续重试。
+
+## E-222：互动追问（followUp）回复串进新题的互动面板（已解决）
+- **现象**（0.4.65 体检发现）：提问后点「重新出题」，旧题的 AI 回复到达后被追加进新题的 `tutorTurns`。
+- **解决**：`requestFollowUp` 发起时记录课题 `createdAt` 与 `runToken`，回调按两者校验，过期回复整体丢弃。
+
+## E-223：错误库在主线程做同步文件 IO、流式预览 O(n²) 重扫（已解决）
+- **现象**（0.4.65 体检发现）：① 每次 record/promptHints 都在主线程全量序列化+重写整库文件（最多 80 条）；② 流式预览每 36 字符就对全量半截 JSON 重扫一次，长输出时解析成本 O(n²)。
+- **解决**：① 错误库落盘改到后台单线程排队写（最后快照生效），新增 `flush()` 供测试等待，`clear()` 先 flush 再删文件避免被旧快照复活；② 解析阈值随全文长度放大（>1200 字 200、>3000 字 500），整段解析成本压回 O(n)。
+
+## E-224：第 1 步分镜越权多写步骤导致与大纲错位（已解决）
+- **现象**（0.4.65 体检发现）：模型无视「steps 只放第 1 步」返回 2~3 步且自造标题时照单全收，后续续写严格按大纲标题出题 → 相邻步骤内容重复或跳步。
+- **解决**：第 1 步解析时除首步外只保留标题与大纲对应项一致的额外步骤，不一致的直接丢弃。
+
+## E-225：播放器四处小体验问题（等待卡假启动/0 步不开播/首句 TTS 误报/恢复重讲）（已解决）
+- **现象**（0.4.65 体检发现）：① 「正在思考下一步…」时点播放图标变暂停却无行可播；② 后台还在写分镜时进授课页，0 步使自动播放永不启动；③ 首句系统 TTS 只等 1.5 秒即误报「语音均不可用」；④ 暂停后恢复一律回到句首整句重讲。
+- **解决**：① 等待卡时点播放直接置回等待态不再假启动；② 区分「0 步被动没播」与「用户主动暂停」（`userPaused`），分镜到达后自动开播；③ 系统 TTS 初始化等待放宽到 4 秒；④ 本句已完整写出时恢复播放不再重置 `typed/spokenCursor`，直接续播下一句。
+
+## E-226：公式渲染四处小问题——scrollX 偏移残留、显式 $…$ 中文红码、下标 b 变 β、cot/sec/csc 图像消失（已解决）
+- **现象**（0.4.65 体检发现）：① 公式 A 横向滑到中段后切到公式 B，B 停在 A 遗留偏移上「缺开头」；② `$当x=2$` 这类含中文的显式定界直接喂 KaTeX 渲染成红码；③ Unicode 无拉丁下标 b，此前映射成希腊 β 扭曲数学含义；④ `cot/sec/csc` 不在函数名表，含它们的函数题图像与数据卡整体静默消失。
+- **解决**：① `ScrollState` 按 `html` 重建；② 新增 `hasPlainCjk`，显式定界含未包 `\text` 的中文时按普通文本输出；③ 移除 `b→ᵦ` 映射保留原字符；④ `MathExpression` 补齐 cot/sec/csc 求值（含零除保护）。
+
+## E-227：换我来讲草稿被清空、滑块吞滚动与误改、重复参数名联动、OCR 大图 OOM、追问后强拉滚动（已解决）
+- **现象**（0.4.65 体检发现）：① 换我来讲输入框以 `acceptedSteps.size/lastAttempt` 作 remember key，AI 异步返回时重建输入框清空草稿；② 参数滑块 `drag` 消费全方向手势，手指落在滑块上页面滚不动，且按下即误改参数；③ 模型输出重复参数名时两个滑块绑同一个值联动跳变；④ 48MP 原图解码峰值 60-70MB，OOM 被吞成「图片读取失败」；⑤ 提问后任意 `tutorBusy/tutorError` 变化强制滚到黑板底部。
+- **解决**：① 草稿改常驻 `remember`（提交时手动清空）；② 滑块手势改为横向拖动调参、纵向不消费交给父级滚动、单击（未拖动）跳转；③ `params.distinctBy { name }` 去重；④ 题图解码上限收紧到 ~2048px 并在 OOM 时逐级加倍 `inSampleSize` 重试；⑤ 追问滚动效果复用用户拖动 5 秒暂停守卫。
+
+## E-228：断点仅存内存——进程被杀后全链路重跑重复计费（已解决）
+- **现象**（0.4.65 体检遗留）：`LectureCheckpoint` 纯内存对象，进程被杀 / 页面被系统回收后，重新讲同一道题要重新 OCR → 规范题 → 检索 → 备课，已完成阶段全部重新计费。
+- **解决**（0.4.66）：`LectureCheckpoint` 新增 `copy()` 与 JSON 快照序列化（`toJson/restoreFrom`）；新增 `LectureCheckpointStore` 落盘（`filesDir/lecture_checkpoint/`，题图独立 jpg 避免单文件过大）；`LectureViewModel` 在读题确认、各阶段完成事件、讲题结束/失败时异步落盘，启动时恢复——整课已生成完直接回到授课页，部分完成则恢复题面供断点续跑；「重新出题/回到输入页」清空断点。修复 `android.util.Base64` 在 JVM 单测不可用的问题（Store 与测试统一改 `java.util.Base64`，minSdk 26 支持）。
+
+## E-229：每段公式一个 WebView 实例——内存峰值高、滚动重建白屏（已解决）
+- **现象**（0.4.65 体检遗留）：`LatexMathText` 每个实例 `new WebView()` 并各自加载 katex.min.js；多步课程同屏 10+ 个 WebView 同时存活，滚出 LazyColumn 即 destroy、滚回重新 load 白屏 + 字体重排。
+- **解决**（0.4.66）：新增 `LatexWebViewPool` 共享池（上限 4）：`android.content.MutableContextWrapper` 创建、acquire 时重绑当前 context 并脱离旧父级、release 时 context 退回 application 再入池，超上限才 destroy；每次 factory 重新注册 webViewClient / JS Bridge，回调始终指向当前组合；`onDispose` 归还池而不是 destroy。
+
+---
+
+以下 E-230~E-236 为 0.4.67 全模块体检（AI 讲题之外）新发现，**均待解决**，按 P0 → P1 → P2 排序。
+
+## E-230（P0）：上传资料无体积上限——大文件全量读入内存 OOM 崩溃（已解决，0.4.68）
+- **现象**：`WorkspaceFileParser.readWithProgress`（WorkspaceFileParser.kt:348-382）用 `ByteArrayOutputStream` 把所选文件全量读入内存，无任何体积上限。上传入口的文件选择器接受任意类型，用户误选 1-2GB 视频时字节全进堆内存直接 OOM 崩溃；在线转换分支（parseOnline）同样先全量读再上传。
+- **解决**（0.4.68）：companion 新增 `MAX_SOURCE_BYTES = 50MB`；`parse()` 在读入前用 `sizeOf` 预检（体积已知且超限直接返回「文件过大」）；`readWithProgress` 循环内补中途拦截（体积未知 sizeOf=-1 时也能在读超限时报错而不是 OOM）。
+- **守则**：凡 `openInputStream` 全量读用户文件前，先查 `OpenableColumns.SIZE` 设防；体积查不到就在读循环里按累计量拦截。
+
+## E-231（P1）：预算金额解析浮点截断——部分金额少记 1 分（已解决，0.4.68）
+- **现象**：`BudgetCalc.parseYuanToCents`（BudgetCalc.kt:18）用 `(toDouble() * 100).toLong()` 截断。已数值验证：`"4.35"`→434（应 435）、`"2.05"`→204（应 205）、`"0.29"`→28（应 29）——二进制浮点表示略小于真值时 toLong() 向下截断，金额系统性少记 1 分。手动记账 / 账单导入 / AI 自然语言记账全部走这个入口。`BudgetCalcTest` 只覆盖 12.5/12.50/0.01/100 等恰好无损的样本，未暴露此缺陷。
+- **解决**（0.4.68）：改为按字符串分段解析（正则已保证格式）：整数段 `toLongOrNull()*100` + 小数段（1 位 ×10、2 位直取），超 12 位整数判非法；`BudgetCalcTest` 新增 `parseYuanNoFloatTruncation` 回归用例（4.35/2.05/0.29/8.86/1686.01/0.1）。
+- **守则**：金额一律不经浮点；「元转分」用字符串拆段或 BigDecimal。
+
+## E-232（P1）：删除待办后 todospace 文件永久残留（已解决，0.4.68）
+- **现象**：`WorkspaceDao.deleteSourcesForTodo`（WorkspaceEntities.kt:111）全工程**零调用方**。`TodoRepositoryImpl.remove/removeCycle` 只删 todo 行，`TodoViewModel.remove` 也无清理。删除待办后其 todospace 上传文件 / 照片笔记解析稿 / 引用副本（kind != summary）永久留在 workspace_docs，继续出现在「我的文件」、学科空间、知识索引与 AI 全局召回——既是数据堆积，也是脏数据串扰（已删待办的资料仍被其他对话召回）。
+- **旁证（无需修）**：提醒闹钟清理由 `ReminderCoordinator` 差量取消兜底（进程内）+ BootReceiver 重建（重启后），闭环成立。
+- **解决**（0.4.68）：`TodoRepositoryImpl.remove`（普通分支与循环轮次分支）与 `removeCycle` 在同一 Room 事务内调用 `database.workspaceDao().deleteSourcesForTodo(id)`，随待办清理其 todospace 文档（引用副本按拷贝语义一并删除）；summary 完成总结按设计保留全局可查。新增 `TodoRemovalCascadeTest` 2 项回归（普通删除清文件留总结、整组循环删除清每轮文件）。
+
+## E-233（P2）：对话页流式输出强制拉回底部——用户回看被打断（待解决）
+- **现象**：`ChatScreen.kt:515-528` 两个 LaunchedEffect 在 draft 每次增长时无条件 `scrollToEnd`。流式回答期间用户上滑回看历史消息会被持续拉回底部（AI 讲题页 0.4.64 已修同类问题：监听 `DragInteraction.Start` 暂停跟随 5 秒，对话页未同步）。
+- **修法建议**：复用讲题页方案——`listState.interactionSource` 收集拖动事件，回看后 5 秒内暂停自动跟随。
+
+## E-234（P2）：待办改标题后已排提醒仍播旧标题（待解决）
+- **现象**：`ReminderCoordinator`（ReminderCoordinator.kt:47-63）只在 `triggerAt` 变化时重新排程；只改待办标题不动时间时，AlarmManager 里 PendingIntent 携带的仍是旧 title，闹钟触发时 `ReminderReceiver` 直接用 intent 里的 title 发通知——用户看到的是改名前的待办名。
+- **修法建议**：diff 条件补上标题变化，或 Receiver 触发时按 todoId 查最新标题。
+
+## E-235（P2）：备份恢复先清空照片目录，缺图备份产生裂图笔记（待解决）
+- **现象**：`BackupManager` 恢复流程（BackupManager.kt:273-284）先 `photosDir.listFiles()?.forEach { it.delete() }` 清空照片目录再按 zip 写入。若备份 zip 缺某张照片（导出中断/换设备后照片目录不同），DB 里 NotePhoto 行恢复了但图片文件不存在 → 笔记页裂图，且旧照片已被清空无法回退。
+- **修法建议**：恢复前校验 zip 照片与 DB 行完整性（缺失时提示「备份缺 N 张照片」），或改为逐张写入成功再清理旧文件的覆盖策略。
+
+## E-236（P2）：金额显示用默认 Locale 格式化——逗号小数 locale 显示异常（待解决）
+- **现象**：`BudgetCalc.centsToYuanDisplay`（BudgetCalc.kt:23）`"%.2f".format(cents / 100.0)` 使用默认 Locale；在逗号小数点的系统语言（fr/pt 等）下显示 `12,50`，与输入框只接受点号（parseYuanToCents 正则）口径不一致。
+- **修法建议**：改 `String.format(Locale.CHINA, "%.2f", ...)`，与应用日期格式化口径一致。
+
+## E-237（P1）：AI 讲题暂停后恢复播放，当前句整句重复朗读（已解决，0.4.69）
+- **现象**：讲题中点暂停再点播放，正在朗读的句子从头重读一遍（整句重复），0.4.65 注释意图「本句写完不重讲」被暂停处理破坏。
+- **根因**：暂停按钮处理（LectureBoard.kt）在暂停时执行 `spokenCursor = -1`——主循环 LaunchedEffect 恢复后看到 spokenCursor != cursor 就把本句重新发起朗读，与本句是否已写完无关。
+- **解决**：暂停只 `narrator.stop()` 停声音、保留 `spokenCursor = cursor`；恢复时仅当 `typed < lineText.length`（半句）才 `typed=0; spokenCursor=-1` 回句首重讲，否则显式保持 `spokenCursor = cursor` 直接续播下一句。
+
+## E-238（P1）：AI 讲题语音逐句堆积——同一句反复朗读 / 显示与语音错位（已解决，0.4.69）
+- **现象**：长句朗读未完已推进到下一句时，系统 TTS 用 QUEUE_ADD 把新句排在旧句后继续读，队列越积越长；表现为语音反复读旧句、与字幕/板书推进不一致。
+- **根因**：0.4.64 将 `LectureTts.speak` 改为 `QUEUE_ADD`（当时为保尾音），但 0.4.61 引入的 spokenCursor 守卫已保证同一句只会发起一次朗读，队列里永远只应有当前句，QUEUE_ADD 在重讲/快速推进等异常路径让旧句残留排队。
+- **解决**：改回 `QUEUE_FLUSH`——新句发起时旧句立即出队，杜绝堆积。
+
+## E-239（P1）：云端 TTS 与本地 TTS 同时出声，两路声音重叠（已解决，0.4.69）
+- **现象**：上一句走系统 TTS 回退、下一句切换云端片段（或反之）时，新旧两路音频叠着播放出杂音。
+- **根因**：主循环发起新句朗读前从不清理上一路引擎；`playClip` 只 stop MediaPlayer 不停系统 TTS，`system.speak` 也不停云端播放器。
+- **解决**：主循环在 `spokenCursor != cursor` 分支最先调用 `narrator.stop()`（同时停云端播放器与系统队列）再合成/播放，保证同一时刻只有一个引擎出声；「先想一想」首句路径同理受 playClip 的 stopPlayer 保护。
+
+## E-240（P2）：板书区被大段朗读文字稿占满，与字幕内容重复（已解决，0.4.69）
+- **现象**：板书时间轴每行直接渲染 `cue.say`（朗读稿全文），板书区变成大段文字，核心步骤/公式被淹没，且与底部字幕完全重复。
+- **解决**：`BoardLine` 增加 `board` 字段承载 cue.board 短板书；板书行只写短板书（无短板书的句子不上黑板），say 长文字稿退到字幕；新增全屏文字稿 Dialog（点字幕胶囊弹出，自动暂停/关闭自动恢复），短板书、target=line 批注与朗读稿逐句对应呈现；备课/续写 prompt 增加 cue.board（10–20 字、与 say 一一对应）输出说明。
+
+## E-241（P0）：待办对话调用 AI 讲题后显示旧课、新题无法开讲（已解决，0.4.70）
+- **现象**：在待办对话里让 AI 调用讲题（teach_problem）跳到讲题页后，页面展示的是上一次的旧课（READY 断点），新题没有开讲，用户感知为「待办 AI 没法调用讲题」。
+- **根因**：`LectureViewModel.init → restoreCheckpoint()` 无条件恢复磁盘旧断点并直接置为 READY；`LectureScreen` 原先只在 `phase == INPUT` 时才 `run(新题)`，旧 READY 状态把新题挡掉了。
+- **解决**：`LectureViewModel.startNewQuestion(text, subject, context, auto)`：若当前状态来自磁盘恢复，先取消任务、清空检查点/状态回到 INPUT，再在 auto 时用新题开跑；`LectureScreen` 对带入非空 `initialQuestion`（非 replayLesson）统一走该入口。
+
+## E-242（P0）：跨待办引用原文可能被 4000 字预览截断 / emoji 长文跳读；源文档编辑后引用副本不同步（已解决，0.4.70）
+- **现象**：跨待办空间引用进来的资料在部分场景下内容不完整或与源文档后续修改不一致，各模块（todospace 抽屉、我的文件、AI 上下文）看到的不是同一份内容。
+- **根因**：① 引用拷贝与判重逻辑散落在 ChatScreen 界面层，用 4000 字预览内容兜底、按来源文案字符串判重；② `readFullContent` 与备份导出分段用 Kotlin `String.length`（UTF-16 单元）推进 SQLite `substr`（按码点计数）偏移，含 emoji 等增补字符时跳读/截断；③ 引用副本只是静态快照，源文档编辑后副本不更新。
+- **解决**：Room v16 为 `workspace_docs` 增加 `refDocId`（MIGRATION_15_16 + 备份 DTO/Mapper 同步）；仓储新增 `copyReferenceToTodo`（整篇分段读全文、按 `refDocId` 判重、写入来源链接并返回 Ok/Duplicate/SourceMissing），ChatScreen 只负责展示结果；`editDocument` 后 `syncReferenceCopies` 把标题/正文/标签同步到所有引用副本；分段读取改按 `codePointCount` 推进；文件详情对话框展示「引用自」来源。

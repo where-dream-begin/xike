@@ -107,7 +107,8 @@ data class BackupUserStateDto(val stateJson: String, val updatedAt: Long)
 data class BackupWorkspaceDocDto(
     val id: Long, val kind: String, val todoId: Long? = null, val goalId: Long? = null,
     val subject: String = "", val title: String, val content: String, val tags: String = "",
-    val sourceName: String = "", val createdAt: Long, val updatedAt: Long
+    val sourceName: String = "", val createdAt: Long, val updatedAt: Long,
+    val refDocId: Long = 0
 )
 
 @Serializable

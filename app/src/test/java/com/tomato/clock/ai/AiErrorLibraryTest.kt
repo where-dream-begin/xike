@@ -84,6 +84,7 @@ class AiErrorLibraryTest {
             val first = AiErrorLibrary(file = file, now = { 10L })
             first.recordIssues("outline", listOf("缺少 outline 数组（至少 3 步课程大纲）"), "raw")
             first.recordIssues("outline", listOf("缺少 outline 数组（至少 3 步课程大纲）"), "raw")
+            first.flush() // 0.4.65 落盘改后台线程，测试需要等待写完成
             val second = AiErrorLibrary(file = file, now = { 20L })
             val entries = second.entries("outline")
             assertEquals(1, entries.size)

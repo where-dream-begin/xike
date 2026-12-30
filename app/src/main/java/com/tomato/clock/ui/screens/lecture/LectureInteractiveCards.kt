@@ -345,7 +345,9 @@ internal fun LectureTeachBackCard(
             }
             if (!tb.complete) {
                 Text(tb.prompt, fontSize = 13.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold, color = p.text)
-                var draft by remember(tb.acceptedSteps.size, tb.lastAttempt) { mutableStateOf("") }
+                // 0.4.65：不再以 acceptedSteps/lastAttempt 作 remember key——AI 异步返回会重建输入框
+                // 把用户打到一半的草稿清空；提交时已手动清空，这里保持常驻
+                var draft by remember { mutableStateOf("") }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = draft,

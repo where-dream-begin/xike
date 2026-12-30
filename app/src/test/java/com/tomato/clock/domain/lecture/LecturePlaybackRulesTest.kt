@@ -23,6 +23,34 @@ class LecturePlaybackRulesTest {
     }
 
     @Test
+    fun boardTailWaitsForRemainingStepsBeforeSummary() {
+        // 还在讲已生成步骤
+        assertEquals(LecturePlaybackRules.BoardTail(), LecturePlaybackRules.boardTail(1, 3, generationComplete = false))
+        // 讲到已生成内容末尾、后续分镜仍在生成：停在「正在思考」，不提前出课堂小结
+        assertEquals(
+            LecturePlaybackRules.BoardTail(waitingForMore = true),
+            LecturePlaybackRules.boardTail(3, 3, generationComplete = false)
+        )
+        // 全部分镜完成才出课堂小结
+        assertEquals(
+            LecturePlaybackRules.BoardTail(finished = true),
+            LecturePlaybackRules.boardTail(3, 3, generationComplete = true)
+        )
+        // 续写中断：显示继续生成入口，也不出小结
+        assertEquals(
+            LecturePlaybackRules.BoardTail(interrupted = true),
+            LecturePlaybackRules.boardTail(3, 3, false, "续写失败")
+        )
+        // 示例课按已完成处理
+        assertEquals(
+            LecturePlaybackRules.BoardTail(finished = true),
+            LecturePlaybackRules.boardTail(3, 3, false, null, demo = true)
+        )
+        // 没有板书行时不误判
+        assertEquals(LecturePlaybackRules.BoardTail(), LecturePlaybackRules.boardTail(0, 0, false))
+    }
+
+    @Test
     fun revealTargetRewritesProgressiveSubtitleWithoutBlankFrames() {
         // 未开始直接显示全文（标题/预览用）
         assertEquals(10, LecturePlaybackRules.revealTarget(false, false, true, 0, 10))

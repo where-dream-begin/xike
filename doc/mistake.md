@@ -1129,3 +1129,32 @@ easoningTokens；全量单测 515/515 通过。
 ## E-205：流水线直接调用 android.util.Log 导致 JVM 单测全挂（已解决）
 - **现象**：0.4.57 在 `LecturePipeline.requestJsonStreaming` 中直接调用 `android.util.Log.w`，本地 JVM 单测出现 `Method w in android.util.Log not mocked`，24 个讲题用例失败。
 - **解决**：诊断日志统一用 `runCatching { android.util.Log.w(...) }` 包裹（真机正常输出、JVM 单测安全忽略），重跑全量单测通过。
+
+## E-206：三级流式/并行化改造后既有讲题单测与新事件顺序不一致（已解决）
+- **现象**：0.4.59 把「大纲+前3步」拆成大纲→第1步→预取2、3步、检索/复算并行后，既有 `LecturePipelineTest` / `LecturePipelineResumeTest` 出现失败：请求次数由 2 变 4（normalize+大纲+第1步+续写）、`Prepared/Retrieved` 事件顺序随检索是否配置而变化、fake 未按新提示词路由大纲/第 1 步/续写、出现重复 `PREPARE RUNNING`、测试夹具缺 outline 时新大纲阶段拿不到 seconds。
+- **解决**：① `emitDraft` 非完成态不再重复发 `Stage(PREPARE, RUNNING)`；② fake 增加大纲路由（从 prepareResult 推导 outline，缺省按旁白长度估算 seconds）、续写按标题匹配步骤；③ 更新既有用例的请求计数/事件顺序/活动文案断言；④ 新增三级流式顺序、检索与大纲并行、复算后台不阻塞三类用例；全量 944 项单测通过。
+
+## E-207：后续分镜未写完就提前蹦出课堂小结（已解决）
+- **现象**：边讲边写时第 1 步分镜刚讲完，后台还没把后续分镜写完，页面就直接出现了「✎ 课堂小结」。
+- **原因**：① `LectureBoardView` 的 `lines` 只按 `lesson.createdAt` 缓存，后续 `LessonDraft` 同一 createdAt 追加步骤时不会重建板书时间轴；② `finished = cursor >= lines.size` 未区分「全部分镜已完成」与「已生成部分讲完、后台仍在写」。
+- **解决**：`lines` 改为按 `lesson.createdAt, lesson.steps` 重建；新增 `LecturePlaybackRules.boardTail(cursor, lineCount, generationComplete, continuationError, demo)` 区分 finished / waitingForMore / interrupted；等待时显示「正在思考下一步…」提示卡（含已写步数并自动滚动），新分镜到达后自动续播；续写中断时显示原因与「继续生成」按钮；只有分镜全部完成或示例课才展示课堂小结。
+
+## E-208：备课阶段反复同类出错、每次自动重试两次耗时很长（已解决）
+- **现象**：每次备课模型输出总会同类出错并自动重试，白白占用大量时间；此前只有 `AiJsonLog` 落盘日志，历史错误没有被后续请求利用。
+- **解决**：新增 `AiErrorLibrary`，把 JSON 解析失败（truncated / 单引号 / 尾逗号 / Python 字面量等）、schema 校验失败（大纲不足 3 条、标题重复、步骤缺 title/narration 等）、输出需自动修复、超时等智能归类为稳定 errorKey；按「任务 + 错误类型」去重入库（重复出现只累加次数，不重复新增），持久化到 `filesDir/ai_error_library.jsonl`；规范题、整课大纲、第 1 步分镜、续写分镜每次请求前先读取错误库并把「历史易错库提醒」注入提示词；`AppContainer` 注入流水线并新增 `AiErrorLibraryTest` 覆盖归类、去重、持久化与提示注入。
+
+## E-209：非严格模式提前结束专注被记为放弃、看板进行中专注轴不刷新（已解决）
+- **现象**：非严格模式下在专注页退出待办倒计时，本轮专注被记为「放弃」不计入今日待办时长；数据看板「今日专注时间轴」里进行中的会话一直显示 0 分钟，不会随时间实时变化。
+- **解决**：新增 `PomodoroFinishRules.earlyFinishAllowed`，非严格模式下专注页退出与番茄钟提前结束都走 `finishFocusEarly()`（≥1 分钟计入、<1 分钟丢弃），严格模式仍按放弃并更新弹窗/按钮文案；`FocusTimelineItem` 增加 `ongoing`，`todayTimeline` 接收 `now` 实时计算进行中会话，`DashboardViewModel` 增加 5 秒时钟流驱动重算，UI 显示进行中标签与实时分钟。
+
+## E-210：错误库只进不出、模型升级后旧指纹仍拦截（已解决）
+- **现象**：错误库持续累积会让查询与提示词越来越重；旧模型时代的高频错误在新模型已不出现时仍被前置拦截。
+- **解决**：`AiErrorLibrary` 增加 90 天半衰期衰减（`decayedWeight`，提示中标注已降权）并按权重/已修复状态清理旧条目；记录 `model`，模型升级后连续 2 次注入未复发标记 `repaired` 不再拦截，再次出现则自动复活；同类错误保留最近 2 条原始样本 `samples`；累计权重 ≥4 后反向统计高频易错字段并输出「高频易错字段·主动预防」，把错误库从被动拦截升级为主动预防。
+
+## E-211：待办计时完成（待办完成）后不显示复盘（已解决）
+- **现象**：通过待办计时倒计时自然结束并自动完成待办后，页面直接进入休息/结束，没有弹出复盘；手动在待办列表勾选完成才有复盘。
+- **原因**：`PomodoroViewModel` 自动完成待办时只发出 `StateEvent.TodoCompleted`，`MainActivity` 未把该结果接到 `ReviewViewModel.startReview`。
+- **解决**：`PomodoroViewModel` 新增 `onReviewTriggered` 回调，在计时自然完成自动完成待办、自然结束未自动完成、中途放弃、非严格模式提前结束且计入专注时触发；`MainActivity` 注入 `reviewVm.startReview(todoId)`；并新增番茄钟触发复盘单测。
+
+## E-212：复盘像问卷、只输出文字、不能反哺下次规划（已解决）
+- **解决**：`ReviewCoach` 按四类场景（顺利完成 / 完成但拖延 / 今天未完成 / 连续多次失败）做「观察 → 1 个关键问题 → 回答后 1 个追问 → 可执行建议」的教练式两轮；复盘结束生成行动规则并通过 `ActionRuleStore` 写入长期记忆 `ai_memories`，`TodoAiAssistant` 与 `ContextAssembler` 在下次 AI 规划待办前读取并注入【历史复盘行动规则】。

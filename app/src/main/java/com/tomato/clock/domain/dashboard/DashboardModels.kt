@@ -16,7 +16,9 @@ data class FocusTimelineItem(
     val minutes: Int,
     val label: String,
     val subject: String,
-    val completed: Boolean
+    val completed: Boolean,
+    /** 0.4.62：是否正在进行中（endAt / minutes 随当前时间实时更新） */
+    val ongoing: Boolean = false
 )
 
 /** 看板内嵌学习报告摘要 */
@@ -219,24 +221,30 @@ object DashboardAggregator {
         return hit * 100 / closed.size
     }
 
-    /** 今日专注时间轴：今天开始的会话（含进行中与中途放弃），带待办标题/学科 */
+    /**
+     * 今日专注时间轴：今天开始的会话（含进行中与中途放弃），带待办标题/学科。
+     * 0.4.62：进行中的会话以 [now] 作为实时结束时间与时长，配合看板定时刷新即可实时显示今日专注轴。
+     */
     fun todayTimeline(
         sessions: List<com.tomato.clock.data.db.PomodoroSessionEntity>,
         todos: List<com.tomato.clock.data.db.TodoEntity>,
-        todayStart: Long
+        todayStart: Long,
+        now: Long = todayStart
     ): List<FocusTimelineItem> {
         val todoById = todos.associateBy { it.id }
         return sessions.filter { it.startedAt in todayStart until todayStart + DAY_MS }
             .sortedBy { it.startedAt }
             .map { s ->
                 val todo = s.todoId?.let { todoById[it] }
-                val end = s.endedAt ?: s.startedAt
+                val ongoing = s.endedAt == null
+                val end = s.endedAt ?: maxOf(s.startedAt, now)
                 FocusTimelineItem(
                     id = s.id, startAt = s.startedAt, endAt = end,
                     minutes = ((end - s.startedAt) / 60_000).toInt().coerceAtLeast(0),
                     label = todo?.title ?: "自由专注",
                     subject = todo?.subject?.ifBlank { "未分类" } ?: "自由专注",
-                    completed = s.completed
+                    completed = s.completed,
+                    ongoing = ongoing
                 )
             }
     }

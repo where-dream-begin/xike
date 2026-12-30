@@ -4,7 +4,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.tomato.clock.ai.AiResult
 import com.tomato.clock.data.datastore.SettingsRepository
+import com.tomato.clock.data.repository.AiMemoryRepository
 import com.tomato.clock.data.repository.TodoRepository
+import com.tomato.clock.domain.analyze.ActionRuleStore
 import com.tomato.clock.domain.state.StateEvent
 import com.tomato.clock.domain.state.StateUpdater
 import com.tomato.clock.domain.workspace.TodoWorkspaceArchiver
@@ -30,7 +32,9 @@ class TodoViewModel(
     private val now: () -> Long
     , private val stateUpdater: StateUpdater? = null,
     /** 融合升级：待办完成 → todospace+对话总结成 MD，写入全局知识库 */
-    private val workspaceArchiver: TodoWorkspaceArchiver? = null
+    private val workspaceArchiver: TodoWorkspaceArchiver? = null,
+    /** 0.4.63：复盘沉淀的行动规则（AI 拆解待办前注入提示词） */
+    private val memoryRepository: AiMemoryRepository? = null
 ) : ViewModel() {
 
     private val sortMode = MutableStateFlow(TodoSortMode.LOCAL)
@@ -73,7 +77,9 @@ class TodoViewModel(
         if (input.isEmpty() || aiState.value is TodoAiState.Running) return
         aiState.value = TodoAiState.Running
         viewModelScope.launch {
-            when (val result = aiAssistant.generateTodos(input, now())) {
+            // 0.4.63：把复盘行动规则带进 AI 规划，形成复盘 → 下次规划的闭环
+            val rules = ActionRuleStore.loadRules(memoryRepository)
+            when (val result = aiAssistant.generateTodos(input, now(), rules)) {
                 is AiResult.Success -> {
                     result.data.forEach { draft ->
                         todoRepository.add(

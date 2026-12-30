@@ -49,6 +49,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tomato.clock.di.appContainer
 import com.tomato.clock.data.datastore.AppSettings
 import com.tomato.clock.domain.pomodoro.PomodoroEngine
+import com.tomato.clock.domain.pomodoro.PomodoroFinishRules
 import com.tomato.clock.domain.pomodoro.PomodoroPhase
 import com.tomato.clock.domain.pomodoro.PomodoroViewModel
 import com.tomato.clock.domain.recommend.Recommendation
@@ -302,12 +303,24 @@ fun PomodoroScreen(
                     OutlinedButton(
                         shape = InkButtonShape,
                         onClick = {
-                            // 0.4.37：专注 → 提前结束（满 1 分钟计入，不足 1 分钟不计）；休息 → 退出休息/循环
-                            if (state.phase == PomodoroPhase.FOCUS) vm.finishFocusEarly() else vm.giveUp()
+                            // 0.4.62：非严格模式专注 → 提前结束（满 1 分钟计入，不足 1 分钟丢弃）；严格模式仍按放弃；休息 → 退出休息/循环
+                            if (state.phase == PomodoroPhase.FOCUS) {
+                                if (PomodoroFinishRules.earlyFinishAllowed(settings.strictModeEnabled)) vm.finishFocusEarly()
+                                else vm.giveUp()
+                            } else vm.giveUp()
                         },
                         enabled = state.phase != PomodoroPhase.IDLE,
                         modifier = Modifier.weight(1f).height(44.dp)
-                    ) { Text(if (state.phase == PomodoroPhase.BREAK && state.cycleTotal > 1) "退出循环" else "提前结束", fontSize = 14.sp) }
+                    ) {
+                        Text(
+                            when {
+                                state.phase == PomodoroPhase.BREAK && state.cycleTotal > 1 -> "退出循环"
+                                state.phase == PomodoroPhase.FOCUS && settings.strictModeEnabled -> "放弃本轮"
+                                else -> "提前结束"
+                            },
+                            fontSize = 14.sp
+                        )
+                    }
                     OutlinedButton(
                         shape = InkButtonShape,
                         onClick = { onEnterFocus?.invoke() },

@@ -91,6 +91,38 @@ internal object LectureJsonSchemas {
         listOf("normalizedText")
     )
 
+    /** 0.4.59：只出整课大纲（步骤标题 + 一句话要点），单次输出短、首屏快 */
+    val outlineOnly: JsonObject = obj(
+        mapOf(
+            "title" to str(),
+            "outline" to arrayOf(
+                obj(
+                    mapOf(
+                        "title" to str(),
+                        "seconds" to num(),
+                        "estimatedSeconds" to num(),
+                        "keyPoint" to str()
+                    ),
+                    listOf("title")
+                )
+            )
+        ),
+        listOf("title", "outline")
+    )
+
+    /** 0.4.59：只写第 1 步分镜（连同共用 scene 与课堂配套题） */
+    val stepOne: JsonObject = obj(
+        mapOf(
+            "steps" to arrayOf(stepSchema()),
+            "scene" to objAny(),
+            "quickChecks" to arrayOf(objAny()),
+            "variant" to objAny(),
+            "warmups" to arrayOf(objAny()),
+            "teachBack" to objAny()
+        ),
+        listOf("steps")
+    )
+
     /** 备课首段：整课大纲 + 前 3 步分镜 */
     val prepare: JsonObject = obj(
         mapOf(
@@ -157,6 +189,21 @@ internal object LectureJsonSchemas {
             }
         }
     }
+
+    /** 0.4.59：大纲阶段校验——至少 3 步，每步标题非空且不能重复 */
+    fun validateOutline(obj: JsonObject): List<String> = buildList {
+        val arr = obj["outline"] as? JsonArray
+        if (arr == null) {
+            add("缺少 outline 数组（至少 3 步课程大纲）")
+            return@buildList
+        }
+        val titles = arr.mapNotNull { (it as? JsonObject)?.let { o -> o.str("title").trim().takeIf { t -> t.isNotEmpty() } } }
+        if (titles.size < 3) add("outline 有效步骤不足 3 条（当前 ${titles.size} 条），每项必须有非空 title")
+        if (titles.isNotEmpty() && titles.distinct().size != titles.size) add("outline 步骤标题存在重复")
+    }
+
+    /** 0.4.59：单步分镜校验（第 1 步或预取段） */
+    fun validateSingleStep(obj: JsonObject): List<String> = validateSteps(obj, minSteps = 1)
 
     fun validatePrepare(obj: JsonObject, minSteps: Int = 3): List<String> = buildList {
         addAll(validateSteps(obj, minSteps))

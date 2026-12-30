@@ -207,8 +207,56 @@ class LecturePipelineTest {
         override suspend fun completeJsonObject(request: ChatRequest): AiResult<JsonObject> {
             jsonRequests += request
             if (delayMs > 0L) kotlinx.coroutines.delay(delayMs)
+            val u = request.userText()
+            if (u.contains("【第一级：只出整课大纲】")) {
+                return when (val p = prepareResult) {
+                    is AiResult.Success -> {
+                        var outline = p.data["outline"] as? kotlinx.serialization.json.JsonArray
+                        if (outline == null || outline.isEmpty()) {
+                            // 兼容没给 outline 的测试夹具：从 steps 推导课程大纲
+                            val stepsArr = p.data["steps"] as? kotlinx.serialization.json.JsonArray
+                                ?: kotlinx.serialization.json.JsonArray(emptyList())
+                            outline = kotlinx.serialization.json.JsonArray(stepsArr.mapNotNull { el ->
+                                val o = el as? JsonObject ?: return@mapNotNull null
+                                val t = o.str("title")
+                                if (t.isBlank()) null else kotlinx.serialization.json.buildJsonObject {
+                                    put("title", t)
+                                    // 与 pipeline parseSteps 一致：显式 estimatedSeconds 优先，否则按旁白长度估算
+                                    val sec = o.str("estimatedSeconds").toIntOrNull()
+                                        ?: (o.str("narration").length / 5).coerceIn(12, 90)
+                                    put("seconds", sec)
+                                }
+                            })
+                        }
+                        AiResult.Success(kotlinx.serialization.json.buildJsonObject {
+                            put("title", p.data.str("title"))
+                            put("outline", outline)
+                        })
+                    }
+                    is AiResult.Failure -> p
+                }
+            }
             jsonHandler?.let { return it(request) }
-            return if (request.userText().contains("【题目重写要求】")) normalizeResult else prepareResult
+            if (u.contains("【续写要求】") && u.contains("【本次只写这")) {
+                // 0.4.59：默认续写从 prepareResult 里按请求标题挑出对应步骤
+                val p = prepareResult
+                if (p is AiResult.Success) {
+                    val allSteps = p.data["steps"] as? kotlinx.serialization.json.JsonArray
+                        ?: kotlinx.serialization.json.JsonArray(emptyList())
+                    val section = u.substringAfter("【本次只写这").substringBefore("【续写要求】")
+                    val wanted = Regex("""(?m)^\d+\.\s*(.+?)\s*$""").findAll(section)
+                        .map { it.groupValues[1].trim() }.toList()
+                    val matched = wanted.mapNotNull { title ->
+                        allSteps.firstOrNull { it is JsonObject && it.str("title").trim() == title }
+                    }
+                    if (matched.isNotEmpty()) {
+                        return AiResult.Success(kotlinx.serialization.json.buildJsonObject {
+                            put("steps", kotlinx.serialization.json.JsonArray(matched))
+                        })
+                    }
+                }
+            }
+            return if (u.contains("【题目重写要求】")) normalizeResult else prepareResult
         }
 
         override suspend fun completeStream(
@@ -235,12 +283,14 @@ class LecturePipelineTest {
 
     private class FakeWebSearch(
         private val outcome: SearchOutcome = SearchOutcome.Disabled,
-        private val error: Throwable? = null
+        private val error: Throwable? = null,
+        private val delayMs: Long = 0L
     ) : WebSearchClient {
         val queries = mutableListOf<Pair<String, Int>>()
         override suspend fun isConfigured(): Boolean = true
         override suspend fun search(query: String, maxResults: Int): SearchOutcome {
             queries += query to maxResults
+            if (delayMs > 0L) kotlinx.coroutines.delay(delayMs)
             error?.let { throw it }
             return outcome
         }
@@ -291,8 +341,104 @@ class LecturePipelineTest {
         val ai = FakeLectureAi(streamFailure = AiResult.Failure.Network(IOException("HTTP 400")))
         val result = LecturePipeline(ai, null, null).run(LectureInput(text = "求二次函数最值"))
         assertTrue(result is LectureResult.Success)
-        // normalize + prepare 各回退一次非流式请求
-        assertEquals(2, ai.jsonRequests.size)
+        // normalize + 大纲 + 第 1 步各回退一次非流式；第 4 步来自续写
+        assertEquals(4, ai.jsonRequests.size)
+    }
+
+    // ------------------------------------------------------------------
+    // 0.4.59：三级流式（大纲 → 第 1 步 → 后台预取 2、3 步）+ 检索/复算并行
+    // ------------------------------------------------------------------
+
+    @Test
+    fun outlineThenSingleFirstStepThenPrefetchTwoThree() = runBlocking {
+        var requestsAtFirstContinuation = -1
+        var draftsAtFirstContinuation = 0
+        val all = defaultSteps()
+        val events = mutableListOf<LectureEvent>()
+        val fake = FakeLectureAi(jsonHandler = { req ->
+            val u = req.userText()
+            when {
+                u.contains("【题目重写要求】") -> AiResult.Success(DEFAULT_NORMALIZE)
+                u.contains("【分段输出·第二级") -> AiResult.Success(prepareJson(steps = listOf(all[0])))
+                u.contains("【续写要求】") -> {
+                    if (requestsAtFirstContinuation < 0) {
+                        requestsAtFirstContinuation = 0
+                        draftsAtFirstContinuation = events.count { it is LectureEvent.LessonDraft }
+                    }
+                    val section = u.substringAfter("【本次只写这").substringBefore("【续写要求】")
+                    val wanted = Regex("""(?m)^\d+\.\s*(.+?)\s*$""").findAll(section)
+                        .map { it.groupValues[1].trim() }.toSet()
+                    AiResult.Success(prepareJson(steps = all.filter { it.str("title").trim() in wanted }))
+                }
+                else -> AiResult.Failure.Parse("unexpected prompt")
+            }
+        })
+        val result = LecturePipeline(fake, null, null).run(LectureInput(text = "求二次函数最值"), events::add)
+        assertTrue(result is LectureResult.Success)
+        val lesson = (result as LectureResult.Success).lesson
+        assertEquals(4, lesson.steps.size)
+        // 第一级：只请求大纲（1200 token），不要求分镜
+        val outlineReq = fake.jsonRequests.first { it.userText().contains("【第一级：只出整课大纲】") }
+        assertEquals("xike_outline", outlineReq.jsonSchemaName)
+        assertEquals(1200, outlineReq.maxTokens)
+        assertTrue(outlineReq.userText().contains("keyPoint"))
+        // 第二级：只请求第 1 步分镜（1800 token）
+        val step1Req = fake.jsonRequests.first { it.userText().contains("【分段输出·第二级") }
+        assertEquals("xike_step", step1Req.jsonSchemaName)
+        assertEquals(1800, step1Req.maxTokens)
+        assertTrue(step1Req.userText().contains("只写第 1 步"))
+        // 第 1 步就绪立刻发草稿，此时续写请求尚未返回（drafts 已有 1 条）
+        assertEquals(1, draftsAtFirstContinuation)
+        val drafts = events.filterIsInstance<LectureEvent.LessonDraft>()
+        assertEquals(listOf(1, 3, 4), drafts.map { it.generatedSteps })
+        assertFalse(drafts.first().complete)
+        assertTrue(drafts.last().complete)
+        // 后台预取第一批正好是第 2、3 步
+        val firstContinue = fake.jsonRequests.first { it.userText().contains("【续写要求】") }
+        assertTrue(firstContinue.userText().contains("本次只写这 2 步"))
+        assertTrue(firstContinue.userText().contains("配方：找顶点"))
+        assertTrue(firstContinue.userText().contains("对称轴与单调性"))
+    }
+
+    @Test
+    fun retrievalRunsInParallelWithOutlineAndDoesNotDelayFirstDraft() = runBlocking {
+        val hits = listOf(SearchHit("资料X", "https://example.com/x", "关键提示：先配方再看区间"))
+        val web = FakeWebSearch(SearchOutcome.Ok(hits, "tavily"), delayMs = 90)
+        val ai = FakeLectureAi()
+        val events = mutableListOf<LectureEvent>()
+        val result = LecturePipeline(ai, web, null).run(LectureInput(text = "求二次函数最值"), events::add)
+        assertTrue(result is LectureResult.Success)
+        // 大纲先流式完成并立刻推送骨架；此时检索还在后台跑（所以 Prepared 在 Retrieved 之前）
+        val preparedAt = events.indexOfFirst { it is LectureEvent.Prepared }
+        val retrievedAt = events.indexOfFirst { it is LectureEvent.Retrieved }
+        assertTrue("大纲应先于检索结果就绪：prepared=$preparedAt retrieved=$retrievedAt", preparedAt in 0 until retrievedAt)
+        // 检索结果汇合后喂入第 1 步分镜 prompt
+        val step1Prompt = ai.jsonRequests.first { it.userText().contains("【分段输出·第二级") }.userText()
+        assertTrue(step1Prompt.contains("资料X"))
+        assertTrue(step1Prompt.contains("先配方再看区间"))
+    }
+
+    @Test
+    fun verifyRunsInBackgroundWithoutBlockingFirstDraft() = runBlocking {
+        val checker = LectureAnswerChecker { _, _ ->
+            kotlinx.coroutines.delay(120)
+            "最小值 -1（x=2），最大值 3（x=0）"
+        }
+        val events = mutableListOf<LectureEvent>()
+        val ai = FakeLectureAi()
+        val result = LecturePipeline(ai, null, null, answerChecker = checker)
+            .run(LectureInput(text = "求二次函数最值"), events::add)
+        assertTrue(result is LectureResult.Success)
+        val firstDraftAt = events.indexOfFirst { it is LectureEvent.LessonDraft }
+        val verifiedAt = events.indexOfFirst { it is LectureEvent.Verified }
+        // 复算在后台进行，第 1 步草稿/开讲通知不必等它；复算结果随后才推给界面
+        assertTrue("firstDraft=$firstDraftAt verified=$verifiedAt", firstDraftAt in 0 until verifiedAt)
+        val verified = events.filterIsInstance<LectureEvent.Verified>().single()
+        assertEquals(LectureVerifyStatus.MATCH, verified.status)
+        // 且复算活动文案不再出现旧的「未得出结论，继续备课」阻塞说法
+        assertTrue(events.filterIsInstance<LectureEvent.Activity>().any {
+            it.stage == LectureStage.NORMALIZE && it.text.contains("后台并行")
+        })
     }
 
     @Test
@@ -321,11 +467,15 @@ class LecturePipelineTest {
         assertTrue("result=$result", result is LectureResult.Success)
         val lesson = (result as LectureResult.Success).lesson
 
-        // —— AI：只调 2 次（NORMALIZE + PREPARE），且不走 complete 回退 ——
-        assertEquals(2, ai.jsonRequests.size)
+        // —— AI：0.4.59 三级流式 = NORMALIZE + 大纲 + 第 1 步（3 步）+ 续写第 4 步，且不走 complete 回退 ——
+        assertEquals(4, ai.jsonRequests.size)
         assertEquals(0, ai.completeRequests.size)
         val normalizeReq = ai.jsonRequests[0]
-        val prepareReq = ai.jsonRequests[1]
+        val outlineReq = ai.jsonRequests[1]
+        val prepareReq = ai.jsonRequests[2]
+        assertEquals("xike_outline", outlineReq.jsonSchemaName)
+        assertEquals(1200, outlineReq.maxTokens)
+        assertTrue(outlineReq.userText().contains("【第一级：只出整课大纲】"))
         assertEquals(1, normalizeReq.messages.size)
         assertEquals(ChatRole.USER, normalizeReq.messages[0].role)
         assertTrue(normalizeReq.messages[0].content is ChatContent.Text)
@@ -338,9 +488,10 @@ class LecturePipelineTest {
         assertTrue(prepareReq.jsonMode)
         assertEquals(AiTaskProfile.REASONING, prepareReq.profile)
         assertEquals(0.35, prepareReq.temperature, 1e-9)
-        // 0.4.13：首段分镜只写前 3 步（3200 token），不再一次等整节 6000 token 的教案。
-        assertEquals(3200, prepareReq.maxTokens)
-        assertTrue(prepareReq.userText().contains("这是第一段：只写前 3 步"))
+        // 0.4.59：第 1 步分镜单独请求（1800 token）
+        assertEquals(1800, prepareReq.maxTokens)
+        assertEquals("xike_step", prepareReq.jsonSchemaName)
+        assertTrue(prepareReq.userText().contains("【分段输出·第二级：只写第 1 步分镜"))
         assertTrue(prepareReq.userText().contains(NORMALIZED_TEXT))
         assertTrue(prepareReq.userText().contains("最小值 -1（x=2），最大值 3（x=0）"))
         assertTrue(prepareReq.userText().contains("配方找顶点，再比较端点"))
@@ -355,6 +506,7 @@ class LecturePipelineTest {
                 LectureStage.READ to LectureStageStatus.DONE,
                 LectureStage.NORMALIZE to LectureStageStatus.RUNNING,
                 LectureStage.NORMALIZE to LectureStageStatus.DONE,
+                // 未配置检索时 RETRIEVE 立即完成；配置检索后的并行顺序由 retrievalOkSeparatesSources... 覆盖
                 LectureStage.RETRIEVE to LectureStageStatus.RUNNING,
                 LectureStage.RETRIEVE to LectureStageStatus.DONE,
                 LectureStage.PREPARE to LectureStageStatus.RUNNING,
@@ -368,9 +520,10 @@ class LecturePipelineTest {
             it !is LectureEvent.Stage && it !is LectureEvent.Progress && it !is LectureEvent.Activity &&
                 it !is LectureEvent.Partial
         }
+        // 未配置检索时：Read → Normalized → 检索无结果 → 大纲骨架（Prepared）→ 分镜草稿
         assertEquals(
-            listOf("Read", "Normalized", "Retrieved", "Prepared", "LessonDraft"),
-            nonStage.map { it::class.simpleName }
+            listOf("Read", "Normalized", "Retrieved", "Prepared"),
+            nonStage.take(4).map { it::class.simpleName }
         )
         assertTrue((nonStage.last() as LectureEvent.LessonDraft).complete)
         assertTrue(events.indexOfFirst { it is LectureEvent.Read } < events.indexOfFirst { it is LectureEvent.Normalized })
@@ -381,12 +534,12 @@ class LecturePipelineTest {
         assertEquals(text.trim(), read.originalText)
         assertEquals("", read.ocrText)
         assertEquals(lesson.problem, (nonStage[1] as LectureEvent.Normalized).problem)
-        val retrieved = nonStage[2] as LectureEvent.Retrieved
+        val firstPrepared = events.filterIsInstance<LectureEvent.Prepared>().first()
+        assertEquals(lesson.outline, firstPrepared.outline)
+        assertEquals(lesson.title, firstPrepared.title)
+        val retrieved = events.filterIsInstance<LectureEvent.Retrieved>().single()
         assertEquals(emptyList<LectureSource>(), retrieved.sources)
         assertTrue(retrieved.note.contains("未联网"))
-        val prepared = nonStage[3] as LectureEvent.Prepared
-        assertEquals(lesson.outline, prepared.outline)
-        assertEquals(lesson.title, prepared.title)
 
         // —— 教案字段 ——
         assertEquals("微课：二次函数的最值", lesson.title)
@@ -514,7 +667,8 @@ class LecturePipelineTest {
         assertTrue(readDone.note.contains("OCR 模型（回退）"))
         val lesson = (result as LectureResult.Success).lesson
         assertEquals(read.originalText, lesson.originalText)
-        assertEquals(2, ai.allRequestCount)
+        // 0.4.59：normalize + 大纲 + 第 1 步 + 续写剩余 1 步
+        assertEquals(4, ai.allRequestCount)
         assertEquals(4, lesson.steps.size)
     }
 
@@ -625,7 +779,7 @@ class LecturePipelineTest {
         val readDone = events.filterIsInstance<LectureEvent.Stage>()
             .first { it.stage == LectureStage.READ && it.status == LectureStageStatus.DONE }
         assertEquals("当前模型不支持图片输入，且 OCR 未配置；已用输入的题目文字", readDone.note)
-        assertEquals(2, ai.allRequestCount)
+        assertEquals(4, ai.allRequestCount)
     }
 
     @Test
@@ -647,7 +801,7 @@ class LecturePipelineTest {
         assertTrue(readDone.note.contains("图片识别失败"))
         assertTrue(readDone.note.contains("识别超时"))
         assertEquals(1, ocrFail.calls.size)
-        assertEquals(2, ai.allRequestCount)
+        assertEquals(4, ai.allRequestCount)
 
         // 无文字：OCR Failure → READ Failure（保留 OCR 的 message）
         val eventsFail = mutableListOf<LectureEvent>()
@@ -713,7 +867,7 @@ class LecturePipelineTest {
             assertEquals(lesson.retrievalNote, retrieveDone.note)
             assertTrue(events.any { it is LectureEvent.Stage && it.stage == LectureStage.PREPARE && it.status == LectureStageStatus.DONE })
             assertTrue(events.none { it is LectureEvent.Stage && it.status == LectureStageStatus.FAILED })
-            assertEquals(2, ai.allRequestCount)
+            assertEquals(4, ai.allRequestCount)
         }
         // 具体的失败原因会进入 note
         val failedResult = LecturePipeline(FakeLectureAi(), FakeWebSearch(SearchOutcome.Failed("检索服务超时")), null)
@@ -761,7 +915,8 @@ class LecturePipelineTest {
                 .first { it.stage == LectureStage.RETRIEVE && it.status == LectureStageStatus.DONE }.note
         )
 
-        val preparePrompt = ai.jsonRequests[1].userText()
+        // 0.4.59：检索与大纲并行，结果在大纲完成后喂入第 1 步分镜 prompt
+        val preparePrompt = ai.jsonRequests.first { it.userText().contains("【分段输出·第二级") }.userText()
         assertTrue(preparePrompt.contains("资料1"))
         assertTrue(preparePrompt.contains("https://example.com/1"))
         assertTrue(preparePrompt.contains(longSnippet.take(300)))
@@ -791,7 +946,8 @@ class LecturePipelineTest {
         assertEquals(4, lesson.steps.size)
         assertEquals("微课：二次函数的最值", lesson.title)
         assertEquals(NORMALIZED_TEXT, lesson.problem.normalizedText)
-        assertEquals(2, ai.jsonRequests.size)
+        // 0.4.59：normalize + 大纲 + 第 1 步 + 续写第 4 步
+        assertEquals(4, ai.jsonRequests.size)
         assertEquals(0, ai.completeRequests.size)
     }
 
@@ -816,12 +972,13 @@ class LecturePipelineTest {
         val lesson = (result as LectureResult.Success).lesson
         assertEquals(4, lesson.steps.size)
         assertEquals(3L, lesson.createdAt)
-        assertEquals(2, ai.jsonRequests.size)
-        assertEquals(2, ai.completeRequests.size)
+        // 0.4.59：normalize / 大纲 / 第 1 步 / 续写 各一次 json + 一次纯文本回退
+        assertEquals(4, ai.jsonRequests.size)
+        assertEquals(4, ai.completeRequests.size)
         assertTrue(ai.completeRequests.all { !it.jsonMode })
         assertTrue(ai.completeRequests.all { it.profile == AiTaskProfile.REASONING })
         assertTrue(ai.completeRequests[0].userText().contains("【题目重写要求】"))
-        assertTrue(ai.completeRequests[1].userText().contains("【教学要求（务必逐条落实）】"))
+        assertTrue(ai.completeRequests[2].userText().contains("【教学要求（务必逐条落实）】"))
     }
 
     // ------------------------------------------------------------------
@@ -832,12 +989,22 @@ class LecturePipelineTest {
     fun firstSegmentRetriesOnceWhenTooFewStepsThenSucceeds() = runBlocking {
         var prepareCalls = 0
         val ai = FakeLectureAi(jsonHandler = { req ->
-            if (req.userText().contains("【题目重写要求】")) {
-                AiResult.Success(DEFAULT_NORMALIZE)
-            } else {
-                prepareCalls++
-                if (prepareCalls == 1) AiResult.Success(prepareJson(steps = defaultSteps().take(2)))
-                else AiResult.Success(DEFAULT_PREPARE)
+            val u = req.userText()
+            when {
+                u.contains("【题目重写要求】") -> AiResult.Success(DEFAULT_NORMALIZE)
+                u.contains("【分段输出·第二级") -> {
+                    prepareCalls++
+                    if (prepareCalls == 1) AiResult.Success(prepareJson(steps = emptyList()))
+                    else AiResult.Success(DEFAULT_PREPARE)
+                }
+                u.contains("【续写要求】") -> {
+                    val all = defaultSteps()
+                    val section = u.substringAfter("【本次只写这").substringBefore("【续写要求】")
+                    val wanted = Regex("""(?m)^\d+\.\s*(.+?)\s*$""").findAll(section)
+                        .map { it.groupValues[1].trim() }.toSet()
+                    AiResult.Success(prepareJson(steps = all.filter { it.str("title").trim() in wanted }))
+                }
+                else -> AiResult.Failure.Parse("unexpected prompt")
             }
         })
         val events = mutableListOf<LectureEvent>()
@@ -846,8 +1013,8 @@ class LecturePipelineTest {
         assertTrue(result is LectureResult.Success)
         assertEquals(2, prepareCalls)
         val acts = events.filterIsInstance<LectureEvent.Activity>()
-        assertTrue(acts.any { it.text.contains("首段有效步骤不足") })
-        assertTrue(acts.any { it.text.contains("重试备课请求") })
+        assertTrue(acts.any { it.text.contains("第 1 步分镜为空") })
+        assertTrue(acts.any { it.text.contains("重试写第 1 步分镜") })
         assertTrue(events.last() is LectureEvent.Stage)
     }
 
@@ -864,8 +1031,10 @@ class LecturePipelineTest {
         assertTrue(acts.any { it.stage == LectureStage.READ && it.text.contains("读取输入题目文字") && it.done })
         assertTrue(acts.any { it.stage == LectureStage.NORMALIZE && it.text.contains("提交题目重写与独立求解") && !it.done })
         assertTrue(acts.any { it.stage == LectureStage.NORMALIZE && it.text.contains("规范题完成") && it.done })
-        assertTrue(acts.any { it.stage == LectureStage.PREPARE && it.text.contains("提交备课请求") })
-        assertTrue(acts.any { it.stage == LectureStage.PREPARE && it.text.contains("首段完成") && it.done })
+        assertTrue(acts.any { it.stage == LectureStage.PREPARE && it.text.contains("第一级：生成整课大纲") })
+        assertTrue(acts.any { it.stage == LectureStage.PREPARE && it.text.contains("整课大纲完成") && it.done })
+        assertTrue(acts.any { it.stage == LectureStage.PREPARE && it.text.contains("第二级：写第 1 步分镜") })
+        assertTrue(acts.any { it.stage == LectureStage.PREPARE && it.text.contains("第 1 步分镜就绪") && it.done })
         assertTrue(acts.any { it.stage == LectureStage.PREPARE && it.text.contains("教案完成") && it.done })
         // 所有 Activity 都带真实阶段且最终仍是 Stage 事件收尾
         assertTrue(acts.all { it.stage in LectureStage.values() })
@@ -1082,11 +1251,12 @@ class LecturePipelineTest {
         val r = LecturePipeline(ai, null, null) { 1_700_000_000_000L }
             .run(LectureInput(text = "那这道题呢？", subjectHint = "数学", conversationContext = ctx))
         assertTrue(r is LectureResult.Success)
-        assertEquals(2, ai.jsonRequests.size)
-        assertTrue(ai.jsonRequests[0].userText().contains("同一 AI 对话的上文"))
-        assertTrue(ai.jsonRequests[0].userText().contains("先配方法再比较端点"))
-        assertTrue(ai.jsonRequests[1].userText().contains("同一 AI 对话的上文"))
-        assertTrue(ai.jsonRequests[1].userText().contains("先配方法再比较端点"))
+        assertEquals(4, ai.jsonRequests.size)
+        // normalize、大纲、第 1 步分镜都携带同一对话上文
+        for (i in 0..2) {
+            assertTrue(ai.jsonRequests[i].userText().contains("同一 AI 对话的上文"))
+            assertTrue(ai.jsonRequests[i].userText().contains("先配方法再比较端点"))
+        }
     }
 }
 

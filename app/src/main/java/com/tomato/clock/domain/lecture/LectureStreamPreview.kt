@@ -99,7 +99,9 @@ internal object LectureStreamPreview {
                     append(currentNarration.takeLast(280))
                 }
             } else if (outlineTitles.isNotEmpty()) {
-                append("大纲已生成，正在写第 1 步分镜…")
+                // 0.4.59：现在大纲单独先出，大纲流式阶段只展示课程骨架
+                append("课程骨架已出 ${outlineTitles.size} 步，接着写第 1 步分镜…\n")
+                append(outlineTitles.joinToString(" → "))
             } else if (src.isNotBlank() && !src.startsWith("{")) {
                 append(src.takeLast(280))
             }
@@ -107,9 +109,9 @@ internal object LectureStreamPreview {
         val headline = when {
             stepsSlice != null && stepObjs.isNotEmpty() ->
                 "正在写分镜：已有 ${stepObjs.size} 步草稿" + if (title.isNotBlank()) " · $title" else ""
-            outlineTitles.isNotEmpty() -> "已列出 ${outlineTitles.size} 步大纲，正在写第 1 步"
+            outlineTitles.isNotEmpty() -> "正在列整课大纲：已出 ${outlineTitles.size} 步"
             title.isNotBlank() -> "正在备课：$title"
-            else -> "正在生成整课大纲与前 3 步分镜"
+            else -> "正在生成整课大纲"
         }
         return StreamPreview(title = headline, body = body, lines = lines)
     }

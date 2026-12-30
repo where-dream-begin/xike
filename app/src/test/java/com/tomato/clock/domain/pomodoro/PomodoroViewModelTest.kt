@@ -17,6 +17,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -55,10 +56,12 @@ class PomodoroViewModelTest {
         }
     }
 
-    private class FakeSettingsRepository : SettingsRepository {
-        override val settings: Flow<AppSettings> = flowOf(AppSettings())
+    private class FakeSettingsRepository(
+        private val snapshot: AppSettings = AppSettings()
+    ) : SettingsRepository {
+        override val settings: Flow<AppSettings> = flowOf(snapshot)
         override val aiApiKey: Flow<String?> = flowOf(null)
-        override suspend fun currentSnapshot(): AppSettings = AppSettings()
+        override suspend fun currentSnapshot(): AppSettings = snapshot
         override suspend fun saveAiConfig(baseUrl: String, modelName: String, apiKey: String) = Unit
         override suspend fun updateApiKey(apiKey: String) = Unit
         override suspend fun clearAiConfig() = Unit
@@ -336,6 +339,35 @@ class PomodoroViewModelTest {
         assertEquals(false, ended.first().abandoned)
         assertEquals(PomodoroPhase.IDLE, earlyVm.uiState.value.phase)
         assertEquals(1, earlyVm.uiState.value.focusCountToday)
+    }
+
+    @Test
+    fun focusCompletedWithTodo_triggersReviewAfterTodoCompleted() = runTest {
+        val todoRepo = FakeTodoRepository()
+        val todoId = todoRepo.add("写课程设计代码", "专业课", "", 1, 30, null, false, 0.0, 1_000L)
+        val triggered = mutableListOf<Long>()
+        val vmWithTodo = PomodoroViewModel(
+            pomodoroRepository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings(focusAutoCompleteTodo = true)),
+            engine = engine,
+            todoRepository = todoRepo,
+            onReviewTriggered = { triggered += it }
+        )
+        vmWithTodo.startFocus(todoId = todoId)
+        // 绑定待办时按待办预估时长（30 分钟）计时
+        clock.now = 1_000_000L + 30 * 60_000L
+        vmWithTodo.onTick()
+        // 待办计时自然结束 → 自动完成待办 + 触发 AI 教练复盘（修复此前不显示复盘）
+        assertEquals(2, todoRepo.get(todoId)?.status)
+        assertEquals(listOf(todoId), triggered)
+    }
+
+    @Test
+    fun earlyFinishOnlyAllowedInNonStrictModeAndRequiresOneMinute() {
+        assertTrue(PomodoroFinishRules.earlyFinishAllowed(strictModeEnabled = false))
+        assertFalse(PomodoroFinishRules.earlyFinishAllowed(strictModeEnabled = true))
+        assertTrue(PomodoroFinishRules.countsAsFocus(60_000L))
+        assertFalse(PomodoroFinishRules.countsAsFocus(59_999L))
     }
 
     private suspend fun FakeTodoRepository.observeTodosValue(): List<TodoEntity> = observeTodos().first()

@@ -315,7 +315,11 @@ class AppContainer(private val context: Context) {
                 reviewCardRepository = studyContainer.reviewCardRepository
             ),
             // 0.4.34：独立复算校验（不看参考答案再解一遍）
-            answerChecker = com.tomato.clock.domain.lecture.AiAnswerChecker(aiClient)
+            answerChecker = com.tomato.clock.domain.lecture.AiAnswerChecker(aiClient),
+            // 0.4.61：AI 错误库（同类错误去重持久化，下次同步骤先注入避坑提示）
+            errorLibrary = com.tomato.clock.ai.AiErrorLibrary(
+                file = com.tomato.clock.ai.AiErrorLibrary.fileIn(context)
+            )
         )
     }
 

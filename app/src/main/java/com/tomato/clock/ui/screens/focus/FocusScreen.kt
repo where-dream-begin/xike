@@ -52,6 +52,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tomato.clock.di.appContainer
+import com.tomato.clock.domain.pomodoro.PomodoroFinishRules
 import com.tomato.clock.domain.pomodoro.PomodoroPhase
 import com.tomato.clock.domain.pomodoro.PomodoroViewModel
 import com.tomato.clock.service.focus.FocusForegroundService
@@ -368,11 +369,14 @@ fun FocusScreen(
     }
 
     if (confirmExit) {
+        val earlyAllowed = PomodoroFinishRules.earlyFinishAllowed(settings.strictModeEnabled)
         ExitConfirmDialog(
             confirmSeconds = settings.focusConfirmSeconds,
+            earlyFinishAllowed = earlyAllowed,
             onConfirm = {
                 confirmExit = false
-                vm.giveUp()
+                // 0.4.62：非严格模式允许提前结束（≥1 分钟计入今日待办时长，<1 分钟丢弃不计）；严格模式仍按放弃处理
+                if (earlyAllowed) vm.finishFocusEarly() else vm.giveUp()
                 onSessionEnd()
             },
             onDismiss = { confirmExit = false }
@@ -433,7 +437,13 @@ private fun FocusRing(progress: Float, modifier: Modifier = Modifier) {
 
 /** 3 秒确认弹窗（设计稿 focus.html .scrim .dialog）：确认按钮在倒计时归零前禁用（需求 #11） */
 @Composable
-fun ExitConfirmDialog(confirmSeconds: Int, onConfirm: () -> Unit, onDismiss: () -> Unit) {
+fun ExitConfirmDialog(
+    confirmSeconds: Int,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    /** 0.4.62：非严格模式下为提前结束（≥1 分钟计入），严格模式下为放弃 */
+    earlyFinishAllowed: Boolean = true
+) {
     var remaining by remember { mutableStateOf(confirmSeconds.coerceAtLeast(0)) }
     LaunchedEffect(Unit) {
         while (remaining > 0) {
@@ -445,7 +455,7 @@ fun ExitConfirmDialog(confirmSeconds: Int, onConfirm: () -> Unit, onDismiss: () 
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = "退出本轮专注？",
+                text = if (earlyFinishAllowed) "提前结束本轮专注？" else "退出本轮专注？",
                 fontFamily = FontFamily.Serif,
                 fontWeight = FontWeight.Bold,
                 fontSize = 20.sp
@@ -474,7 +484,11 @@ fun ExitConfirmDialog(confirmSeconds: Int, onConfirm: () -> Unit, onDismiss: () 
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "提前退出本轮番茄将记为 放弃，不计入今日番茄。",
+                    text = if (earlyFinishAllowed) {
+                        "非严格模式：可提前结束本轮，已专注满 1 分钟计入今日待办时长，不足 1 分钟不计入。"
+                    } else {
+                        "严格模式：提前退出将记为 放弃，不计入今日待办时长与今日番茄。"
+                    },
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,

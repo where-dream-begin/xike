@@ -67,6 +67,21 @@ class DashboardFusionTest {
     }
 
     @Test
+    fun todayTimeline_ongoingSessionUpdatesLiveWithNow() {
+        val start = todayStart + 5 * 3_600_000
+        val sessions = listOf(session(9, null, start, null, completed = false))
+        val atStart = DashboardAggregator.todayTimeline(sessions, emptyList(), todayStart, now = start)
+        assertTrue(atStart.single().ongoing)
+        assertEquals(0, atStart.single().minutes)
+
+        val liveNow = start + 12 * 60_000 + 30_000
+        val live = DashboardAggregator.todayTimeline(sessions, emptyList(), todayStart, now = liveNow)
+        assertTrue(live.single().ongoing)
+        assertEquals(12, live.single().minutes)
+        assertEquals(liveNow, live.single().endAt)
+    }
+
+    @Test
     fun reportBriefs_sortedByDateDesc_andKeepsLatestThreeInView() {
         val list = listOf(
             report("2026-12-24", 70, "平稳", "旧报告", 3),

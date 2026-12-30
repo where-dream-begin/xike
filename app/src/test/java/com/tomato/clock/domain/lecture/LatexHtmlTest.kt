@@ -81,6 +81,20 @@ class LatexHtmlTest {
     }
 
     @Test
+    fun scrollXModeUsesNaturalWidthAndReportsWidth() {
+        val page = LatexHtml.page(
+            "$$\\int_0^1 \\frac{x^2+2x+3}{\\sqrt{1-x^2}}\\,dx$$",
+            dark = false, fontSizePx = 15f, lineHeightPx = 24f,
+            scrollX = true
+        )
+        assertTrue(page.contains("class=\"xs\""))
+        assertTrue(page.contains("body.xs{width:max-content"))
+        assertTrue(page.contains("white-space:nowrap"))
+        assertTrue(page.contains("LatexBridge.setWidth"))
+        assertFalse(LatexHtml.page("x=1", dark = false, fontSizePx = 15f, lineHeightPx = 24f).contains("class=\"xs\""))
+    }
+
+    @Test
     fun pageEmbedsPencilMarksAndCandidates() {
         val marks = listOf(
             LectureMark(style = "circle", text = "x \\to 0", note = "关键条件", target = "problem"),

@@ -1113,6 +1113,12 @@ private fun LectureResultPage(
             tutorTurns = state.tutorTurns,
             tutorBusy = state.tutorBusy,
             tutorError = state.tutorError,
+            // 0.4.61：后续分镜未写完时停在「正在思考」，写完自动续播，不再提前出课堂小结
+            generationComplete = state.generationComplete,
+            generatedSteps = state.generatedSteps,
+            plannedSteps = state.plannedSteps,
+            continuationError = state.continuationError,
+            onResume = onRetry,
             onAskStep = openAsk,
             onOpenTeachBack = {
                 onOpenTeachBack()
@@ -1308,7 +1314,13 @@ private fun OutlineCard(outline: List<LectureOutlineItem>, lesson: LectureLesson
                         Text("${i + 1}", fontSize = 10.sp, color = p.accent, fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.width(9.dp))
-                    Text(item.title, fontSize = 13.sp, lineHeight = 19.sp, color = p.text, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Column(Modifier.weight(1f)) {
+                        Text(item.title, fontSize = 13.sp, lineHeight = 19.sp, color = p.text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        // 0.4.59：大纲每步带一句话要点，课程骨架一眼看懂
+                        if (item.keyPoint.isNotBlank()) {
+                            Text(item.keyPoint, fontSize = 10.5.sp, lineHeight = 15.sp, color = p.muted, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                     val vType = lesson?.steps?.getOrNull(i)?.visual?.type?.lowercase()
                     if (vType != null && vType != "none" && vType.isNotBlank()) {
                         Spacer(Modifier.width(6.dp))

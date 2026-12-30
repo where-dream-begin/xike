@@ -76,7 +76,12 @@ data class LectureProblem(
 )
 
 @Serializable
-data class LectureOutlineItem(val title: String, val seconds: Int = 20)
+data class LectureOutlineItem(
+    val title: String,
+    val seconds: Int = 20,
+    /** 0.4.59：大纲阶段的一句话要点，让课程骨架一眼看懂 */
+    val keyPoint: String = ""
+)
 
 @Serializable
 data class LectureMarker(val x: Double, val label: String = "", val y: Double? = null)

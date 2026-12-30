@@ -97,7 +97,9 @@ object LatexHtml {
         dark: Boolean,
         fontSizePx: Float,
         lineHeightPx: Float,
-        marks: List<LectureMark> = emptyList()
+        marks: List<LectureMark> = emptyList(),
+        /** 0.4.60：单条公式超宽时按自然宽度排版并上报宽度，交给 Compose 横向滚动 */
+        scrollX: Boolean = false
     ): String {
         val ink = if (dark) "#E3DCCF" else "#1B1915"
         val body = bodyHtml(text)
@@ -126,15 +128,25 @@ object LatexHtml {
             append("font-size:.72em;line-height:1.25;color:$pen;white-space:nowrap;")
             append("font-family:'Noto Serif CJK SC',serif;font-weight:700;}")
             append(".mknote.on{opacity:1;}")
-            append("</style></head><body><div id=\"content\">")
+            // 0.4.60：超宽单公式模式——公式不折行、不裁剪，body 按自然宽度排版并由 Compose 横向滑动查看
+            if (scrollX) {
+                append("body.xs{width:max-content;margin:0 auto;}")
+                append("body.xs #content{width:max-content;}")
+                append("body.xs .display{overflow:visible;text-align:center;}")
+                append("body.xs .katex-display{margin:0.25em 0;white-space:nowrap;}")
+            }
+            append("</style></head><body")
+            if (scrollX) append(" class=\"xs\"")
+            append("><div id=\"content\">")
             append(body)
             append("</div>")
             append("<script src=\"katex.min.js\"></script>")
             append("<script>")
             append("(function(){")
             append("var MARKS=$marksJson;var markActive=0;var markEls=[];var PEN='$pen';var NS='http://www.w3.org/2000/svg';")
-            append("function report(){try{if(window.LatexBridge&&window.LatexBridge.setHeight){")
-            append("LatexBridge.setHeight(Math.ceil(document.getElementById('content').getBoundingClientRect().height)+(markActive>0?7:0));}}catch(e){}}")
+            append("function report(){try{var c=document.getElementById('content');if(!c)return;var rc=c.getBoundingClientRect();")
+            append("if(window.LatexBridge&&window.LatexBridge.setHeight){LatexBridge.setHeight(Math.ceil(rc.height)+(markActive>0?7:0));}")
+            append("if(window.LatexBridge&&window.LatexBridge.setWidth){LatexBridge.setWidth(Math.ceil(rc.width));}}catch(e){}}")
             append("function render(){var els=document.querySelectorAll('[data-tex]');")
             append("for(var i=0;i<els.length;i++){var el=els[i];var tex=el.getAttribute('data-tex')||'';")
             append("var disp=el.getAttribute('data-display')==='1';")

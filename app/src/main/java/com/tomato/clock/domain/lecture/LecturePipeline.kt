@@ -1,6 +1,7 @@
 package com.tomato.clock.domain.lecture
 
 import com.tomato.clock.ai.AiClient
+import com.tomato.clock.ai.AiErrorLibrary
 import com.tomato.clock.ai.AiResult
 import com.tomato.clock.ai.AiStreamEvent
 import com.tomato.clock.ai.AiTaskProfile
@@ -14,7 +15,10 @@ import com.tomato.clock.ai.describe
 import com.tomato.clock.ai.web.SearchOutcome
 import com.tomato.clock.ai.web.WebSearchClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -22,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -53,6 +58,8 @@ class LecturePipeline(
     private val personalKnowledge: PersonalKnowledgeBase? = null,
     /** 0.4.34：独立复算校验器；为空时跳过校验（保持旧单测/轻量场景行为） */
     private val answerChecker: LectureAnswerChecker? = null,
+    /** 0.4.61：AI 错误库——智能归类失败原因、同类去重；下次同任务先注入避坑提示 */
+    private val errorLibrary: AiErrorLibrary? = null,
     private val now: () -> Long = { System.currentTimeMillis() }
 ) {
 
@@ -88,6 +95,30 @@ class LecturePipeline(
             ticker.cancel()
         }
     }
+
+    /** 0.4.61/0.4.62：把 schema 校验问题智能归类后写入错误库（同任务同类只累加次数，并记录模型与样本）。 */
+    private fun rememberValidationIssues(task: String, issues: List<String>, raw: String = "", model: String = "") {
+        errorLibrary?.recordIssues(task, issues, raw, model)
+    }
+
+    /** 0.4.61/0.4.62：输出需自动修复 / 解析失败 / 超时，同样归类写入错误库。 */
+    private fun rememberOutcomeError(task: String, outcome: JsonOutcome, message: String = "", model: String = "") {
+        val lib = errorLibrary ?: return
+        when (outcome) {
+            is JsonOutcome.Ok -> if (outcome.repaired) lib.recordRepairs(task, outcome.repairs, outcome.raw, model)
+            is JsonOutcome.Err -> {
+                if (outcome.errorKind.isNotBlank()) {
+                    lib.recordParseFailure(task, outcome.errorKind, outcome.raw, model)
+                } else if (message.contains("超时")) {
+                    lib.recordTimeout(task, outcome.raw, model)
+                }
+            }
+        }
+    }
+
+    /** 0.4.61/0.4.62：读取某任务的历史易错提醒（含模型升级已修复判定），注入该任务提示词。 */
+    private fun errorHints(task: String, model: String = ""): String =
+        errorLibrary?.promptHints(task, model).orEmpty()
 
     suspend fun run(input: LectureInput, onEvent: (LectureEvent) -> Unit = {}): LectureResult {
         var stage = LectureStage.READ
@@ -269,7 +300,7 @@ class LecturePipeline(
                 activity(LectureStage.NORMALIZE, "提交题目重写与独立求解", "模型：$modelLabel · 输出结构化题目与答案")
                 val normalizeRequest = ChatRequest(
                     messages = listOf(
-                        ChatMessage(ChatRole.USER, ChatContent.Text(normalizePrompt(raw, input.subjectHint, input.conversationContext)))
+                        ChatMessage(ChatRole.USER, ChatContent.Text(normalizePrompt(raw, input.subjectHint, input.conversationContext) + errorHints("normalize", modelLabel)))
                     ),
                     jsonMode = true,
                     jsonSchema = LectureJsonSchemas.normalize,
@@ -293,9 +324,15 @@ class LecturePipeline(
                     is JsonOutcome.Ok -> LectureJsonSchemas.validateNormalize(o.obj)
                     is JsonOutcome.Err -> emptyList()
                 }
+                rememberOutcomeError(
+                    "normalize", normalizeOutcome,
+                    (normalizeOutcome as? JsonOutcome.Err)?.message.orEmpty(),
+                    modelLabel
+                )
                 if (normalizeOutcome is JsonOutcome.Ok && normalizeIssues.isNotEmpty()) {
                     // 0.4.47/0.4.55：抽取修复后必须过 schema 校验；失败时把原始输出与具体缺字段错误带回去重试一次
                     val rawOut = normalizeOutcome.raw.ifBlank { normalizeOutcome.obj.toString() }
+                    rememberValidationIssues("normalize", normalizeIssues, rawOut, modelLabel)
                     activity(
                         LectureStage.NORMALIZE,
                         "规范题未通过校验，带错误反馈重试",
@@ -313,6 +350,11 @@ class LecturePipeline(
                             extraMessages = feedbackMessages(rawOut, normalizeIssues)
                         )
                     }
+                    rememberOutcomeError(
+                        "normalize", normalizeOutcome,
+                        (normalizeOutcome as? JsonOutcome.Err)?.message.orEmpty(),
+                        modelLabel
+                    )
                 }
                 val normalizedObj = when (normalizeOutcome) {
                     is JsonOutcome.Ok -> normalizeOutcome.obj
@@ -323,11 +365,13 @@ class LecturePipeline(
                 }
                 val normalizedText = normalizedObj.str("normalizedText")
                 if (normalizedText.isBlank()) {
+                    rememberValidationIssues("normalize", listOf("缺少非空字段 normalizedText（完整规范的题干）"), normalizedObj.toString(), modelLabel)
                     activity(LectureStage.NORMALIZE, "规范题失败：AI 未返回规范题目", failed = true)
                     return fail(stage, "题目重写失败：AI 未返回规范题目", onEvent)
                 }
                 val finalNormalizeIssues = LectureJsonSchemas.validateNormalize(normalizedObj)
                 if (finalNormalizeIssues.isNotEmpty()) {
+                    rememberValidationIssues("normalize", finalNormalizeIssues, normalizedObj.toString(), modelLabel)
                     val msg = "题目重写失败：" + finalNormalizeIssues.joinToString("；")
                     activity(LectureStage.NORMALIZE, "规范题未通过 schema 校验", msg.take(160), failed = true)
                     return fail(stage, msg, onEvent)
@@ -358,33 +402,17 @@ class LecturePipeline(
                 built
             }
 
-            // ---------- B2. 0.4.34：独立复算校验（失败/超时不阻塞备课） ----------
-            val verify: LectureVerifyResult = if (cp.verifyDone) {
-                val cached = LectureVerifyResult(cp.verifyStatus, cp.verifyNote, cp.verifySecond)
-                activity(LectureStage.NORMALIZE, "复用断点：独立复算已完成", cached.note, done = true)
-                onEvent(LectureEvent.Verified(cached.status, cached.note, cached.secondAnswer))
-                cached
-            } else if (problem.answer.isBlank() || answerChecker == null) {
-                val skipped = LectureVerifyResult(
-                    LectureVerifyStatus.UNKNOWN,
-                    if (problem.answer.isBlank()) "未给出参考答案，跳过独立复算" else "未启用独立复算校验",
-                    ""
-                )
-                cp.verifyDone = true; cp.verifyStatus = skipped.status; cp.verifyNote = skipped.note; cp.verifySecond = ""
-                skipped
-            } else {
-                activity(LectureStage.NORMALIZE, "独立复算校验：不看参考答案再解一遍", "模型：$modelLabel")
-                val second = try {
-                    withProgress(
-                        stage,
-                        "正在独立复算校验答案",
-                        "不看参考答案，独立求解一遍",
-                        onEvent
-                    ) { answerChecker.solveAgain(problem, inherited) ?: "" }
+            // ---------- B2. 0.4.34：独立复算校验（0.4.59 起后台并行，不再阻塞备课） ----------
+            var verifyJob: Deferred<LectureVerifyResult>? = null
+            suspend fun flushVerify(force: Boolean) {
+                val job = verifyJob ?: return
+                if (!force && !job.isCompleted) return
+                verifyJob = null
+                val result = try {
+                    job.await()
                 } catch (t: Throwable) {
-                    ""
+                    LectureVerifyResult(LectureVerifyStatus.UNKNOWN, "独立复算异常，已跳过", "")
                 }
-                val result = LectureVerifier.verify(problem.answer, second)
                 cp.verifyDone = true
                 cp.verifyStatus = result.status
                 cp.verifyNote = result.note
@@ -395,18 +423,46 @@ class LecturePipeline(
                     LectureVerifyStatus.MISMATCH ->
                         activity(LectureStage.NORMALIZE, "独立复算与参考答案不一致", result.note.take(160), done = true)
                     LectureVerifyStatus.UNKNOWN ->
-                        activity(LectureStage.NORMALIZE, "独立复算未得出结论，继续备课", result.note, done = true)
+                        activity(LectureStage.NORMALIZE, "独立复算未得出结论，已跳过（不影响备课）", result.note, done = true)
                 }
                 onEvent(LectureEvent.Verified(result.status, result.note, result.secondAnswer))
-                result
+            }
+            if (cp.verifyDone) {
+                val cached = LectureVerifyResult(cp.verifyStatus, cp.verifyNote, cp.verifySecond)
+                activity(LectureStage.NORMALIZE, "复用断点：独立复算已完成", cached.note, done = true)
+                onEvent(LectureEvent.Verified(cached.status, cached.note, cached.secondAnswer))
+            } else if (problem.answer.isBlank() || answerChecker == null) {
+                val skipped = LectureVerifyResult(
+                    LectureVerifyStatus.UNKNOWN,
+                    if (problem.answer.isBlank()) "未给出参考答案，跳过独立复算" else "未启用独立复算校验",
+                    ""
+                )
+                cp.verifyDone = true; cp.verifyStatus = skipped.status; cp.verifyNote = skipped.note; cp.verifySecond = ""
+            } else {
+                val checker = answerChecker
+                val verifyTask = problem
+                activity(LectureStage.NORMALIZE, "独立复算校验：后台并行进行", "不阻塞备课 · 模型：$modelLabel")
+                verifyJob = CoroutineScope(coroutineContext).async {
+                    try {
+                        val second = withTimeoutOrNull(45_000L) { checker.solveAgain(verifyTask, inherited) }
+                        if (second == null) {
+                            LectureVerifyResult(LectureVerifyStatus.UNKNOWN, "独立复算超时（45 秒），已跳过", "")
+                        } else {
+                            LectureVerifier.verify(verifyTask.answer, second)
+                        }
+                    } catch (t: Throwable) {
+                        LectureVerifyResult(LectureVerifyStatus.UNKNOWN, "独立复算异常，已跳过", "")
+                    }
+                }
             }
 
-            // ---------- C. RETRIEVE：联网检索（可选增强，失败不阻塞） ----------
+            // ---------- C. RETRIEVE：联网检索与大纲生成并行（可选增强，失败不阻塞） ----------
             stage = LectureStage.RETRIEVE
             if (!cp.retrieveDone) onEvent(LectureEvent.Stage(stage, LectureStageStatus.RUNNING))
             val query = retrieveQuery(problem)
             var sources: List<LectureSource> = cp.sources
             var retrievalNote: String = cp.retrievalNote
+            var retrievalJob: Deferred<Pair<List<LectureSource>, String>>? = null
             if (cp.retrieveDone) {
                 activity(LectureStage.RETRIEVE, "复用断点：知识检索已完成", retrievalNote, done = true)
                 onEvent(LectureEvent.Retrieved(sources, retrievalNote))
@@ -416,50 +472,62 @@ class LecturePipeline(
                 if (search == null) {
                     retrievalNote = "未联网：未配置联网检索服务"
                     activity(LectureStage.RETRIEVE, "未配置联网检索，跳过", done = true)
+                    cp.sources = sources; cp.retrievalNote = retrievalNote; cp.retrieveDone = true
+                    onEvent(LectureEvent.Retrieved(sources, retrievalNote))
+                    onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, retrievalNote))
                 } else {
-                    activity(LectureStage.RETRIEVE, "联网检索：${query.take(60)}", "最多取 4 条 · 失败不影响备课")
-                    retrievalNote = try {
-                        val outcome = withProgress(
-                            stage,
-                            "正在联网检索相关知识点",
-                            "关键词：${query.take(60)}",
-                            onEvent
-                        ) {
-                            withTimeoutOrNull(retrievalTimeoutMs) { search.search(query, 4) }
+                    activity(LectureStage.RETRIEVE, "联网检索后台启动：${query.take(60)}", "与整课大纲并行 · 最多 4 条 · 失败不影响备课")
+                    // 0.4.59：不再等检索完才出大纲——检索在后台跑，大纲先流式生成；结果回来直接喂进分镜 prompt
+                    retrievalJob = CoroutineScope(coroutineContext).async {
+                        try {
+                            val outcome = withTimeoutOrNull(retrievalTimeoutMs) { search.search(query, 4) }
                                 ?: SearchOutcome.Failed("检索超时（${retrievalTimeoutMs / 1000} 秒）")
-                        }
-                        when (outcome) {
-                            is SearchOutcome.Ok -> {
-                                sources = outcome.hits.map { hit ->
-                                    LectureSource(
-                                        title = hit.title.trim(),
-                                        url = hit.url.trim(),
-                                        snippet = hit.snippet.trim(),
-                                        provider = outcome.provider
-                                    )
-                                }.filter { it.title.isNotBlank() || it.snippet.isNotBlank() || it.url.isNotBlank() }
-                                    .distinctBy { it.url.ifBlank { it.title } }
-                                    .take(4)
-                                "已联网检索 " + sources.size + " 条（" + outcome.provider + "）"
+                            when (outcome) {
+                                is SearchOutcome.Ok -> {
+                                    val hits = outcome.hits.map { hit ->
+                                        LectureSource(
+                                            title = hit.title.trim(),
+                                            url = hit.url.trim(),
+                                            snippet = hit.snippet.trim(),
+                                            provider = outcome.provider
+                                        )
+                                    }.filter { it.title.isNotBlank() || it.snippet.isNotBlank() || it.url.isNotBlank() }
+                                        .distinctBy { it.url.ifBlank { it.title } }
+                                        .take(4)
+                                    hits to ("已联网检索 " + hits.size + " 条（" + outcome.provider + "）")
+                                }
+                                SearchOutcome.Disabled -> emptyList<LectureSource>() to "未联网：未配置联网检索服务"
+                                is SearchOutcome.Failed -> emptyList<LectureSource>() to
+                                    ("未联网：" + outcome.reason.trim().ifBlank { "检索失败" })
                             }
-                            SearchOutcome.Disabled -> "未联网：未配置联网检索服务"
-                            is SearchOutcome.Failed -> "未联网：" + outcome.reason.trim().ifBlank { "检索失败" }
+                        } catch (t: Throwable) {
+                            emptyList<LectureSource>() to
+                                ("未联网：" + (t.message?.takeIf { it.isNotBlank() } ?: "检索异常"))
                         }
-                    } catch (t: Throwable) {
-                        sources = emptyList()
-                        "未联网：" + (t.message?.takeIf { it.isNotBlank() } ?: "检索异常")
-                    }
-                    if (sources.isNotEmpty()) {
-                        activity(LectureStage.RETRIEVE, "检索完成：命中 ${sources.size} 条资料", retrievalNote, done = true)
-                    } else {
-                        activity(LectureStage.RETRIEVE, "检索未命中，跳过", retrievalNote)
                     }
                 }
+            }
+            suspend fun finalizeRetrieval(block: Boolean) {
+                val job = retrievalJob ?: return
+                if (!block && !job.isCompleted) return
+                retrievalJob = null
+                val pair = try {
+                    job.await()
+                } catch (t: Throwable) {
+                    emptyList<LectureSource>() to ("未联网：" + (t.message?.takeIf { it.isNotBlank() } ?: "检索异常"))
+                }
+                sources = pair.first
+                retrievalNote = pair.second
                 cp.sources = sources
                 cp.retrievalNote = retrievalNote
                 cp.retrieveDone = true
+                if (sources.isNotEmpty()) {
+                    activity(LectureStage.RETRIEVE, "检索完成：命中 ${sources.size} 条资料（已喂入分镜 prompt）", retrievalNote, done = true)
+                } else {
+                    activity(LectureStage.RETRIEVE, "检索未命中，按模型知识备课", retrievalNote, done = true)
+                }
                 onEvent(LectureEvent.Retrieved(sources, retrievalNote))
-                onEvent(LectureEvent.Stage(stage, LectureStageStatus.DONE, retrievalNote))
+                onEvent(LectureEvent.Stage(LectureStage.RETRIEVE, LectureStageStatus.DONE, retrievalNote))
             }
 
             // ---------- D. PREPARE：分段写分镜，先播第一段、后台续写下一段 ----------
@@ -501,7 +569,7 @@ class LecturePipeline(
                         )
                     )
                 } else {
-                    onEvent(LectureEvent.Stage(stage, LectureStageStatus.RUNNING, "第一段已就绪，准备边讲边续写"))
+                    // 0.4.59：不重复发 PREPARE RUNNING（进入备课时已发），仅推送增量就绪
                     onEvent(LectureEvent.LessonDraft(draft, false, draft.steps.size, maxOf(planned, 1)))
                     onEvent(
                         LectureEvent.Progress(
@@ -519,103 +587,212 @@ class LecturePipeline(
                 return LectureResult.Success(complete)
             }
 
-            var lesson: LectureLesson = cp.lesson ?: run {
-                // 第一段只要 3 步：先给整课大纲和共用基础图，再只写前几步，写完立刻可开讲。
-                val baseAsk = "\n\n【分段输出（优先于上方第 7、18 条）】这是第一段：只写前 3 步完整分镜，放在 steps 中；同时给整节课 5–8 步的完整 outline、title 与共用 scene。不要一次写完全部 steps，其余由后续请求按 outline 续写。outline 必须覆盖整节课，与最终 steps 一一对应。"
-                var planObj: JsonObject? = null
+            // 0.4.59：三级流式——先只出整课大纲 → 再只写第 1 步分镜（立刻可听）→ 后台预取第 2、3 步及后续
+            var lesson: LectureLesson? = cp.lesson
+            if (lesson == null) {
+                // ---------- 第一级：整课大纲（步骤标题 + 一句话要点） ----------
+                var outline: List<LectureOutlineItem> = cp.outline
+                var outlineTitle = cp.outlineTitle
+                if (!cp.outlineDone || outline.size < 3) {
+                    var parsedOutline: List<LectureOutlineItem> = emptyList()
+                    var parsedTitle = ""
+                    var outlineError = ""
+                    var outlineAttempt = 0
+                    var outlineFeedbackRaw = ""
+                    var outlineFeedbackIssues: List<String> = emptyList()
+                    // 0.4.61：开写前先看错误库——把历史同类错误注入本轮提示词
+                    val outlineHistoryHints = errorHints("outline", modelLabel)
+                    while (outlineAttempt < 2 && parsedOutline.size < 3) {
+                        val retryAsk = if (outlineAttempt > 0) {
+                            "\n\n【重试】上一次大纲不合格。请严格只返回 JSON：title 非空、outline 至少 3 条且每项有非空 title（标题不能重复），并补上 seconds 与 keyPoint。"
+                        } else ""
+                        val outlineMessages = buildList {
+                            add(ChatMessage(ChatRole.USER, ChatContent.Text(outlinePrompt(problem, input.conversationContext, personalNotes) + retryAsk + outlineHistoryHints)))
+                            if (outlineAttempt > 0 && outlineFeedbackRaw.isNotBlank() && outlineFeedbackIssues.isNotEmpty()) {
+                                addAll(feedbackMessages(outlineFeedbackRaw, outlineFeedbackIssues))
+                            }
+                        }
+                        val outlineRequest = ChatRequest(
+                            messages = outlineMessages,
+                            jsonMode = true,
+                            jsonSchema = LectureJsonSchemas.outlineOnly,
+                            jsonSchemaName = "xike_outline",
+                            temperature = 0.3,
+                            maxTokens = 1200,
+                            profile = AiTaskProfile.REASONING
+                        )
+                        activity(
+                            LectureStage.PREPARE,
+                            if (outlineAttempt == 0) "第一级：生成整课大纲（步骤标题 + 一句话要点）" else "重试生成整课大纲",
+                            "模型：$modelLabel" + if (outlineAttempt > 0) " · 第 2 次尝试" else ""
+                        )
+                        when (val r = withProgress(
+                            stage,
+                            "正在列整课大纲（步骤标题 + 每步要点）",
+                            "模型：$modelLabel" + if (outlineAttempt > 0) " · 重试第 2 次" else "",
+                            onEvent
+                        ) {
+                            if (outlineAttempt == 0) {
+                                requestJsonStreaming(
+                                    outlineRequest, "备课失败", prepareTimeoutMs, inherited,
+                                    task = "outline", stage = stage, onEvent = onEvent
+                                )
+                            } else {
+                                requestJson(outlineRequest, "备课失败", prepareTimeoutMs, inherited, task = "outline")
+                            }
+                        }) {
+                            is JsonOutcome.Ok -> {
+                                rememberOutcomeError("outline", r, model = modelLabel)
+                                val issues = LectureJsonSchemas.validateOutline(r.obj)
+                                val parsed = parseOutline(r.obj.array("outline"))
+                                if (issues.isNotEmpty() || parsed.size < 3) {
+                                    outlineFeedbackRaw = r.raw.ifBlank { r.obj.toString() }
+                                    outlineFeedbackIssues = issues.ifEmpty {
+                                        listOf("outline 有效步骤不足 3 条（当前 ${parsed.size} 条），每项必须有非空 title")
+                                    }
+                                    rememberValidationIssues("outline", outlineFeedbackIssues, outlineFeedbackRaw, modelLabel)
+                                    activity(
+                                        LectureStage.PREPARE,
+                                        if (parsed.size < 3) "大纲步骤不足（${parsed.size} 步）" else "大纲未通过校验（${outlineFeedbackIssues.first().take(40)}）",
+                                        if (outlineAttempt == 0) "自动重试一次" else "重试后仍不合格",
+                                        failed = outlineAttempt > 0
+                                    )
+                                } else {
+                                    parsedOutline = parsed
+                                    parsedTitle = r.obj.str("title").ifBlank { problem.title }
+                                }
+                            }
+                            is JsonOutcome.Err -> {
+                                outlineError = r.message
+                                outlineFeedbackRaw = r.raw
+                                outlineFeedbackIssues = listOf(
+                                    "上一次输出无法解析为合法 JSON（${r.errorKind.ifBlank { "unknown" }}）"
+                                )
+                                rememberOutcomeError("outline", r, r.message, modelLabel)
+                                activity(LectureStage.PREPARE, "大纲请求失败", r.message.take(160), failed = true)
+                            }
+                        }
+                        outlineAttempt++
+                    }
+                    if (parsedOutline.size < 3) {
+                        val msg = if (outlineError.isNotBlank()) outlineError else "备课失败：教案步骤不足"
+                        activity(LectureStage.PREPARE, "备课失败", msg.take(160), failed = true)
+                        return fail(stage, msg, onEvent)
+                    }
+                    outline = parsedOutline
+                    outlineTitle = parsedTitle
+                    cp.outline = outline
+                    cp.outlineTitle = outlineTitle
+                    cp.outlineDone = true
+                    activity(
+                        LectureStage.PREPARE,
+                        "整课大纲完成：${outline.size} 步",
+                        outline.joinToString(" → ") { it.title }.take(180),
+                        done = true
+                    )
+                } else {
+                    activity(LectureStage.PREPARE, "复用断点：整课大纲已完成", "${outline.size} 步", done = true)
+                }
+                // 课程骨架立刻显示给用户（不等任何分镜）
+                onEvent(LectureEvent.Prepared(outline, outlineTitle))
+                // 检索在后台与大纲并行，此时大概率已完成；完成结果喂进第 1 步及后续所有分镜 prompt
+                finalizeRetrieval(block = true)
+                // 复算若已完成就顺便亮结果，没完成继续后台跑，绝不阻塞
+                flushVerify(force = false)
+
+                // ---------- 第二级：只写第 1 步分镜（SSE 边生成边渲染，写完立刻可听） ----------
                 var firstSteps: List<LectureStep> = emptyList()
-                var firstError = ""
-                var attempt = 0
-                var feedbackRaw = ""
-                var feedbackIssues: List<String> = emptyList()
-                // 0.4.17：首段返回步骤不足时自动重试一次（明确的补全要求），减少偶发解析缺步直接失败
-                while (attempt < 2 && firstSteps.size < 3) {
-                    val ask = baseAsk + if (attempt > 0) {
-                        "\n\n【重试】上一次返回的有效 steps 不足 3 步或格式不合格。请严格只返回 JSON：outline 至少 3 条、steps 至少 3 步，每步的 title 与 narration 都不能为空，narration 为 60–140 字口语讲解。"
-                    } else ""
+                var stepPlan: JsonObject? = null
+                var stepError = ""
+                var stepAttempt = 0
+                var stepFeedbackRaw = ""
+                var stepFeedbackIssues: List<String> = emptyList()
+                val firstTitle = outline.first().title
+                val stepAsk = "\n\n【分段输出·第二级：只写第 1 步分镜（优先于上方第 7、18 条）】整课大纲已确定（共 ${outline.size} 步）：" +
+                    outline.mapIndexed { i, it -> "${i + 1}.${it.title}" }.joinToString("；") +
+                    "。本次只写第 1 步「$firstTitle」的完整分镜（steps 只放这 1 步，title 必须等于「$firstTitle」）；同时给出全课共用 scene 以及 quickChecks、variant、warmups、teachBack（如适用）。不要输出 outline，不要写第 2 步及以后，它们由后续请求按大纲续写。"
+                // 0.4.61：第 1 步分镜开写前先看错误库
+                val stepOneHistoryHints = errorHints("stepOne", modelLabel)
+                while (stepAttempt < 2 && firstSteps.isEmpty()) {
                     val promptMessages = buildList {
-                        add(ChatMessage(ChatRole.USER, ChatContent.Text(preparePrompt(problem, sources, input.conversationContext, personalNotes) + ask)))
-                        if (attempt > 0 && feedbackRaw.isNotBlank() && feedbackIssues.isNotEmpty()) {
-                            addAll(feedbackMessages(feedbackRaw, feedbackIssues))
+                        add(ChatMessage(ChatRole.USER, ChatContent.Text(preparePrompt(problem, sources, input.conversationContext, personalNotes) + stepAsk + stepOneHistoryHints)))
+                        if (stepAttempt > 0) {
+                            add(ChatMessage(ChatRole.USER, ChatContent.Text("【重试】上一次没有返回有效的第 1 步分镜。请严格只返回 JSON：steps 至少 1 步且 title、narration 非空，其余字段按上方要求。")))
+                        }
+                        if (stepAttempt > 0 && stepFeedbackRaw.isNotBlank() && stepFeedbackIssues.isNotEmpty()) {
+                            addAll(feedbackMessages(stepFeedbackRaw, stepFeedbackIssues))
                         }
                     }
-                    val firstRequest = ChatRequest(
+                    val stepRequest = ChatRequest(
                         messages = promptMessages,
                         jsonMode = true,
-                        jsonSchema = LectureJsonSchemas.prepare,
-                        jsonSchemaName = "xike_prepare",
+                        jsonSchema = LectureJsonSchemas.stepOne,
+                        jsonSchemaName = "xike_step",
                         temperature = 0.35,
-                        maxTokens = 3200,
+                        maxTokens = 1800,
                         profile = AiTaskProfile.REASONING
                     )
                     activity(
                         LectureStage.PREPARE,
-                        if (attempt == 0) "提交备课请求：整课大纲 + 前 3 步分镜" else "重试备课请求（补全前 3 步与大纲）",
-                        "模型：$modelLabel" + if (attempt > 0) " · 第 2 次尝试" else ""
+                        if (stepAttempt == 0) "第二级：写第 1 步分镜（写完立刻可开讲）" else "重试写第 1 步分镜",
+                        "模型：$modelLabel" + if (stepAttempt > 0) " · 第 2 次尝试" else ""
                     )
                     when (val r = withProgress(
                         stage,
-                        "正在生成整课大纲与前 3 步分镜",
-                        "模型：$modelLabel" + if (attempt > 0) " · 重试第 2 次" else "",
+                        "正在写第 1 步分镜",
+                        "模型：$modelLabel" + if (stepAttempt > 0) " · 重试第 2 次" else "",
                         onEvent
                     ) {
-                        if (attempt == 0) {
+                        if (stepAttempt == 0) {
                             requestJsonStreaming(
-                                firstRequest, "备课失败", prepareTimeoutMs, inherited,
-                                task = "prepare", stage = stage, onEvent = onEvent
+                                stepRequest, "备课失败", prepareTimeoutMs, inherited,
+                                task = "prepare_step1", stage = stage, onEvent = onEvent
                             )
                         } else {
-                            requestJson(firstRequest, "备课失败", prepareTimeoutMs, inherited, task = "prepare")
+                            requestJson(stepRequest, "备课失败", prepareTimeoutMs, inherited, task = "prepare_step1")
                         }
                     }) {
                         is JsonOutcome.Ok -> {
-                            planObj = r.obj
-                            firstSteps = parseSteps(r.obj.array("steps"))
-                            // 0.4.55：解析/修复成功后仍走完整 schema 校验（字段缺失/类型错误都算不合格）
-                            val schemaIssues = LectureJsonSchemas.validatePrepare(r.obj, minSteps = 3)
-                            if (firstSteps.size < 3 || schemaIssues.isNotEmpty()) {
-                                feedbackRaw = r.raw.ifBlank { r.obj.toString() }
-                                feedbackIssues = buildList {
-                                    addAll(schemaIssues.ifEmpty {
-                                        listOf("steps 有效步骤不足 3 步（当前 ${firstSteps.size} 步），每步 title、narration 都不能为空")
-                                    })
-                                    val outlineCount = parseOutline(r.obj.array("outline")).size
-                                    if (outlineCount < 3) add("outline 不足 3 条（当前 $outlineCount 条）")
+                            rememberOutcomeError("stepOne", r, model = modelLabel)
+                            val parsed = parseSteps(r.obj.array("steps")).take(3)
+                            val issues = LectureJsonSchemas.validateSingleStep(r.obj)
+                            if (parsed.isEmpty() || issues.isNotEmpty()) {
+                                stepFeedbackRaw = r.raw.ifBlank { r.obj.toString() }
+                                stepFeedbackIssues = issues.ifEmpty {
+                                    listOf("steps 为空或每步缺少非空的 title / narration")
                                 }
+                                rememberValidationIssues("stepOne", stepFeedbackIssues, stepFeedbackRaw, modelLabel)
                                 activity(
                                     LectureStage.PREPARE,
-                                    if (firstSteps.size < 3) "首段有效步骤不足（${firstSteps.size} 步）"
-                                    else "首段未通过校验（${feedbackIssues.first().take(40)}）",
-                                    if (attempt == 0) "自动重试一次" else "重试后仍不合格",
-                                    failed = attempt > 0
+                                    if (parsed.isEmpty()) "第 1 步分镜为空" else "第 1 步分镜未通过校验",
+                                    if (stepAttempt == 0) "自动重试一次" else "重试后仍不合格",
+                                    failed = stepAttempt > 0
                                 )
+                            } else {
+                                firstSteps = parsed
+                                stepPlan = r.obj
                             }
                         }
                         is JsonOutcome.Err -> {
-                            firstError = r.message
-                            feedbackRaw = r.raw
-                            feedbackIssues = listOf(
+                            stepError = r.message
+                            stepFeedbackRaw = r.raw
+                            stepFeedbackIssues = listOf(
                                 "上一次输出无法解析为合法 JSON（${r.errorKind.ifBlank { "unknown" }}）"
                             )
-                            activity(LectureStage.PREPARE, "备课请求失败", r.message.take(160), failed = true)
+                            rememberOutcomeError("stepOne", r, r.message, modelLabel)
+                            activity(LectureStage.PREPARE, "第 1 步分镜请求失败", r.message.take(160), failed = true)
                         }
                     }
-                    attempt++
+                    stepAttempt++
                 }
-                val plan = planObj
-                if (plan == null || firstSteps.size < 3) {
-                    val msg = if (plan == null && firstError.isNotBlank()) firstError else "备课失败：教案步骤不足"
+                val plan = stepPlan
+                if (plan == null || firstSteps.isEmpty()) {
+                    val msg = if (stepError.isNotBlank()) stepError else "备课失败：教案步骤不足"
                     activity(LectureStage.PREPARE, "备课失败", msg.take(160), failed = true)
                     return fail(stage, msg, onEvent)
                 }
-                var outline = parseOutline(plan.array("outline")).take(12)
-                if (outline.size < 3) outline = firstSteps.map { LectureOutlineItem(it.title, it.estimatedSeconds) }
-                if (outline.size < 3) {
-                    activity(LectureStage.PREPARE, "备课失败：大纲步骤不足", failed = true)
-                    return fail(stage, "备课失败：教案步骤不足", onEvent)
-                }
                 val partial = LectureLesson(
-                    title = plan.str("title").ifBlank { problem.title },
+                    title = outlineTitle.ifBlank { problem.title },
                     subject = problem.subject,
                     originalText = raw,
                     problem = problem,
@@ -632,34 +809,52 @@ class LecturePipeline(
                     teachBack = parseTeachBack(plan["teachBack"] as? JsonObject)
                 )
                 cp.outline = outline
+                cp.outlineTitle = outlineTitle
+                cp.outlineDone = true
                 cp.remainingTitles = outline.drop(partial.steps.size).map { it.title }
                 cp.lesson = partial
                 activity(
                     LectureStage.PREPARE,
-                    "首段完成：大纲 ${outline.size} 步，已写 ${partial.steps.size} 步",
-                    "可立即开讲，剩余 ${cp.remainingTitles.size} 步由后台续写",
+                    "第 1 步分镜就绪：可立即开讲",
+                    "整课大纲 ${outline.size} 步，剩余 ${cp.remainingTitles.size} 步后台预取中",
                     done = true
                 )
-                partial
+                lesson = partial
+            } else {
+                // 断点续跑：已有部分分镜，直接复用大纲并继续续写
+                if (cp.outline.isNotEmpty()) onEvent(LectureEvent.Prepared(cp.outline, cp.outlineTitle.ifBlank { lesson!!.title }))
+                finalizeRetrieval(block = false)
             }
+            var activeLesson: LectureLesson = lesson!!
 
             if (cp.remainingTitles.isEmpty()) {
                 cp.prepareDone = true
-                emitDraft(lesson, true)
-                return LectureResult.Success(lesson)
+                emitDraft(activeLesson, true)
+                flushVerify(force = true)
+                return LectureResult.Success(activeLesson)
             }
-            emitDraft(lesson, false)
+            // 第一段就绪立即通知可开讲；此时第 2、3 步还在后台预取
+            emitDraft(activeLesson, false)
+            flushVerify(force = false)
 
             while (cp.remainingTitles.isNotEmpty()) {
-                val fromStep = lesson.steps.size + 1
-                val batch = cp.remainingTitles.take(3)
+                val fromStep = activeLesson.steps.size + 1
+                // 0.4.59：首段只有 1 步时先预取第 2、3 步补齐到 3 步，之后每批续写 3 步
+                val batchSize = if (activeLesson.steps.size < 3) {
+                    minOf(3 - activeLesson.steps.size, cp.remainingTitles.size)
+                } else {
+                    minOf(3, cp.remainingTitles.size)
+                }
+                val batch = cp.remainingTitles.take(batchSize)
                 val toStep = fromStep + batch.size - 1
+                // 0.4.61：续写前先看错误库，避免重复踩同类坑
+                val continueHistoryHints = errorHints("continue", modelLabel)
                 val continueRequest = ChatRequest(
                     messages = listOf(
                         ChatMessage(
                             ChatRole.USER,
                             ChatContent.Text(
-                                continuationPrompt(problem, lesson, input.conversationContext, batch)
+                                continuationPrompt(problem, activeLesson, input.conversationContext, batch) + continueHistoryHints
                             )
                         )
                     ),
@@ -679,8 +874,8 @@ class LecturePipeline(
                 while (continueAttempt < 2 && accepted.isEmpty()) {
                     activity(
                         LectureStage.PREPARE,
-                        "续写第 $fromStep–$toStep 步分镜",
-                        "已写 ${lesson.steps.size}/${cp.outline.size} 步" + if (continueAttempt > 0) " · 第 2 次尝试" else ""
+                        "预取/续写第 $fromStep–$toStep 步分镜",
+                        "已写 ${activeLesson.steps.size}/${cp.outline.size} 步" + if (continueAttempt > 0) " · 第 2 次尝试" else ""
                     )
                     val request = if (continueAttempt > 0 && continueFeedbackRaw.isNotBlank() && continueFeedbackIssues.isNotEmpty()) {
                         continueRequest.copy(messages = continueRequest.messages + feedbackMessages(continueFeedbackRaw, continueFeedbackIssues))
@@ -688,17 +883,21 @@ class LecturePipeline(
                     when (val r = withProgress(
                         stage,
                         "正在续写第 $fromStep–$toStep 步分镜",
-                        "已写 ${lesson.steps.size} 步，可边听边等",
+                        "已写 ${activeLesson.steps.size} 步，可边听边等",
                         onEvent
                     ) { requestJson(request, "续写分镜失败", prepareTimeoutMs, inherited, task = "continue") }) {
                         is JsonOutcome.Ok -> {
+                            rememberOutcomeError("continue", r, model = modelLabel)
                             accepted = parseSteps(r.obj.array("steps")).take(batch.size)
                             val issues = LectureJsonSchemas.validateSteps(r.obj, minSteps = 1)
                             if (accepted.isEmpty() || (issues.isNotEmpty() && issues.any { it.contains("缺少") })) {
                                 continueFeedbackRaw = r.raw.ifBlank { r.obj.toString() }
-                                continueFeedbackIssues = (issues.ifEmpty {
+                                val effectiveIssues = issues.ifEmpty {
                                     listOf("steps 为空或每步缺少非空的 title / narration")
-                                }) + "本段必须返回 ${batch.size} 步，标题依次为：" + batch.joinToString("、")
+                                }
+                                rememberValidationIssues("continue", effectiveIssues, continueFeedbackRaw, modelLabel)
+                                continueFeedbackIssues = effectiveIssues +
+                                    "本段必须返回 ${batch.size} 步，标题依次为：" + batch.joinToString("、")
                                 activity(
                                     LectureStage.PREPARE,
                                     "续写未通过校验",
@@ -713,6 +912,7 @@ class LecturePipeline(
                             continueFeedbackIssues = listOf(
                                 "上一次输出无法解析为合法 JSON（${r.errorKind.ifBlank { "unknown" }}）"
                             )
+                            rememberOutcomeError("continue", r, r.message, modelLabel)
                             activity(LectureStage.PREPARE, "续写请求失败", r.message.take(160), failed = true)
                         }
                     }
@@ -720,9 +920,9 @@ class LecturePipeline(
                 }
                 if (accepted.isEmpty()) {
                     val msg = if (continueError.isNotBlank()) {
-                        "已写完 ${lesson.steps.size} 步，可继续播放；续写中断：$continueError"
+                        "已写完 ${activeLesson.steps.size} 步，可继续播放；续写中断：$continueError"
                     } else {
-                        "已写完 ${lesson.steps.size} 步；下一段分镜没有返回有效步骤，可重试从断点继续"
+                        "已写完 ${activeLesson.steps.size} 步；下一段分镜没有返回有效步骤，可重试从断点继续"
                     }
                     activity(LectureStage.PREPARE, "续写未完成，可从断点继续", msg.take(160), failed = true)
                     return fail(stage, msg, onEvent)
@@ -730,19 +930,21 @@ class LecturePipeline(
                 activity(
                     LectureStage.PREPARE,
                     "续写完成：第 $fromStep–${fromStep + accepted.size - 1} 步",
-                    "共 ${lesson.steps.size + accepted.size}/${cp.outline.size} 步",
+                    "共 ${activeLesson.steps.size + accepted.size}/${cp.outline.size} 步",
                     done = true
                 )
-                lesson = lesson.copy(steps = lesson.steps + accepted)
-                cp.lesson = lesson
+                activeLesson = activeLesson.copy(steps = activeLesson.steps + accepted)
+                cp.lesson = activeLesson
                 cp.remainingTitles = cp.remainingTitles.drop(accepted.size)
                 if (cp.remainingTitles.isNotEmpty()) {
-                    emitDraft(lesson, false)
+                    emitDraft(activeLesson, false)
                 }
+                flushVerify(force = false)
             }
             cp.prepareDone = true
-            emitDraft(lesson, true)
-            return LectureResult.Success(lesson)
+            emitDraft(activeLesson, true)
+            flushVerify(force = true)
+            return LectureResult.Success(activeLesson)
         } catch (t: Throwable) {
             // 兜底：任何未预料的异常都收成 Failure，不向调用方抛出
             val msg = "流程异常：" + (t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName)
@@ -1469,6 +1671,45 @@ class LecturePipeline(
         }
     }
 
+    /**
+     * 0.4.59：第一级「只出整课大纲」提示词——短输出、快返回，先让用户看到课程骨架；
+     * 每步只给 title、seconds、keyPoint（一句话要点），不写分镜。
+     */
+    private fun outlinePrompt(
+        problem: LectureProblem,
+        conversationContext: String,
+        personalNotes: String
+    ): String = buildString {
+        appendLine("你是善于启发的理科名师。请先为下面这道题设计一节 AI 讲题动画微课的整课大纲（只出大纲，不写分镜）。")
+        appendLine("【第一级：只出整课大纲】本次只输出课程骨架，不写任何分镜内容。")
+        appendLine("【学科】" + problem.subject.ifBlank { "（未提供）" } + "；【题目】" + problem.title)
+        appendLine("【规范题干】" + problem.normalizedText.take(1800))
+        if (problem.answer.isNotBlank()) appendLine("【参考答案】" + problem.answer.take(400))
+        if (problem.keyMethod.isNotBlank()) appendLine("【关键方法】" + problem.keyMethod.take(240))
+        if (problem.knowledgePoints.isNotEmpty()) appendLine("【知识点】" + problem.knowledgePoints.take(6).joinToString("、"))
+        if (problem.approaches.isNotEmpty()) {
+            appendLine("【解题思路】")
+            problem.approaches.take(3).forEachIndexed { i, a ->
+                appendLine("${i + 1}. ${a.name}：${a.idea.take(80)}")
+            }
+        }
+        if (conversationContext.isNotBlank()) {
+            appendLine("【同一 AI 对话的上文（仅辅助衔接，不要重复）】")
+            appendLine(conversationContext.take(900))
+        }
+        if (personalNotes.isNotBlank()) {
+            appendLine("【学生个人错题/笔记（仅作参考）】")
+            appendLine(personalNotes.take(900))
+        }
+        appendLine("【大纲要求】")
+        appendLine("1. 共 5–8 步，按真实讲课顺序：读题审题 → 思路/方法 → 关键推导（可拆多步）→ 易错点/检验 → 结论与方法归纳。")
+        appendLine("2. 最后一步必须是收束/总结，回扣题目结论并提炼方法。")
+        appendLine("3. 每步只给：title（≤18 字，不能重复）、seconds（预计讲解秒数 12–60）、keyPoint（一句话要点，≤30 字）。")
+        appendLine("4. 只设计大纲，不要写 narration、board、cues、steps、scene、题目答案等分镜内容。")
+        appendLine("【输出格式｜硬性约束】只输出一个合法 JSON 对象，不要解释文字、不要 Markdown 围栏、不要调用工具：")
+        appendLine("""{"title":"微课标题","outline":[{"title":"步骤标题","seconds":20,"keyPoint":"这一步要讲清的一句话要点"}]}""")
+    }
+
     private fun preparePrompt(
         problem: LectureProblem,
         sources: List<LectureSource>,
@@ -1601,6 +1842,9 @@ class LecturePipeline(
             }
             appendLine("【基础 scene（全课共用，不要在本次重定义）】")
             appendLine(Json.encodeToString(LectureScene.serializer(), lesson.scene).take(5000))
+            // 0.4.59：检索结果已并行拿到，直接注入后续分镜 prompt，不再另起一次串行检索
+            appendLine("【联网检索参考资料（仅作补充，禁止编造来源）】")
+            appendLine(buildSourceBlock(lesson.sources).take(1500))
             appendLine("【本次只写这 " + batch.size + " 步，顺序与标题必须一致】")
             batch.forEachIndexed { i, title -> appendLine((from + i).toString() + ". " + title) }
             appendLine("【续写要求】")
@@ -1978,7 +2222,9 @@ class LecturePipeline(
             val title = item.str("title").trim()
             if (title.isEmpty()) return@mapNotNull null
             val seconds = (item.intValue("seconds") ?: item.intValue("estimatedSeconds") ?: 20).coerceIn(4, 120)
-            LectureOutlineItem(title.take(60), seconds)
+            val keyPoint = item.str("keyPoint").ifBlank { item.str("summary") }.ifBlank { item.str("idea") }
+                .replace(Regex("\\s+"), " ").trim().take(48)
+            LectureOutlineItem(title.take(60), seconds, keyPoint)
         }.take(12)
 
     private fun parseVisual(raw: JsonObject?): LectureVisual {

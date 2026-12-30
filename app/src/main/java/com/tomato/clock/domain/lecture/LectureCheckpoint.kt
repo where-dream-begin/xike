@@ -27,6 +27,9 @@ class LectureCheckpoint internal constructor() {
     internal var prepareDone: Boolean = false
     internal var lesson: LectureLesson? = null
     internal var outline: List<LectureOutlineItem> = emptyList()
+    /** 0.4.59：大纲阶段独立断点，重试时不必重新生成课程骨架 */
+    internal var outlineDone: Boolean = false
+    internal var outlineTitle: String = ""
     internal var remainingTitles: List<String> = emptyList()
 
     /** 此检查点完成到哪一步，供界面展示「将从…继续」。 */

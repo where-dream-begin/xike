@@ -20,12 +20,19 @@ import java.util.Locale
 
 class TodoAiAssistant(private val aiClient: AiClient) {
 
-    /** 输入 → AI 拆解为待办草稿（已过 §4.3 校验清洗；全部条目无效时返回 Parse） */
-    suspend fun generateTodos(userInput: String, nowMillis: Long): AiResult<List<GeneratedTodoDraft>> {
+    /**
+     * 输入 → AI 拆解为待办草稿（已过 §4.3 校验清洗；全部条目无效时返回 Parse）。
+     * 0.4.63：[actionRules] 为历史复盘沉淀的行动规则，规划时必须遵守。
+     */
+    suspend fun generateTodos(
+        userInput: String,
+        nowMillis: Long,
+        actionRules: List<String> = emptyList()
+    ): AiResult<List<GeneratedTodoDraft>> {
         val request = ChatRequest(
             messages = listOf(
                 ChatMessage(ChatRole.SYSTEM, ChatContent.Text(GENERATE_SYSTEM_PROMPT)),
-                ChatMessage(ChatRole.USER, ChatContent.Text(generateUserPrompt(userInput, nowMillis)))
+                ChatMessage(ChatRole.USER, ChatContent.Text(generateUserPrompt(userInput, nowMillis, actionRules)))
             ),
             jsonMode = true
         )
@@ -51,9 +58,21 @@ class TodoAiAssistant(private val aiClient: AiClient) {
         }
     }
 
-    private fun generateUserPrompt(userInput: String, nowMillis: Long): String {
+    private fun generateUserPrompt(
+        userInput: String,
+        nowMillis: Long,
+        actionRules: List<String> = emptyList()
+    ): String {
         val nowText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(nowMillis))
-        return "当前时间：$nowText（epoch毫秒=$nowMillis）\n用户输入：$userInput"
+        return buildString {
+            append("当前时间：$nowText（epoch毫秒=$nowMillis）\n用户输入：$userInput")
+            if (actionRules.isNotEmpty()) {
+                append("\n\n【历史复盘行动规则】（来自用户过往复盘的沉淀，本次拆解待办必须遵守）")
+                actionRules.take(5).forEachIndexed { i, rule ->
+                    append("\n${i + 1}. ${rule.take(120)}")
+                }
+            }
+        }
     }
 
     private fun sortUserPrompt(inputs: List<TodoSortInput>, nowMillis: Long): String {
@@ -124,7 +143,8 @@ class TodoAiAssistant(private val aiClient: AiClient) {
                 "输出格式：{\"todos\":[{\"title\":\"不超过50字的具体任务\",\"subject\":\"学科，无法判断填空字符串\"," +
                 "\"detail\":\"补充说明\",\"priority\":1,\"estimatedMinutes\":30,\"startTime\":null}]}。" +
                 "priority取值1/2/3：1=紧急重要，2=常规，3=低优先级。estimatedMinutes为预估分钟数(1到240)。" +
-                "startTime为建议开始时间的epoch毫秒数，无法判断填null。"
+                "startTime为建议开始时间的epoch毫秒数，无法判断填null。" +
+                "若用户消息带有【历史复盘行动规则】，必须遵守其中的拆分、时长与任务粒度要求。"
         const val SORT_SYSTEM_PROMPT =
             "你是学习任务排序助手。根据截止时间紧迫度、优先级(1最高)、预估时长与当前时间，" +
                 "为每个待办计算0到10之间的sortWeight，越大越靠前。只输出JSON对象，禁止输出任何其他文字。" +

@@ -148,6 +148,8 @@ fun TodoListScreen(
             now = { System.currentTimeMillis() }
             , stateUpdater = container.stateUpdater
             , workspaceArchiver = container.todoWorkspaceArchiver
+            // 0.4.63：AI 规划待办前读取复盘沉淀的行动规则
+            , memoryRepository = container.aiMemoryRepository
         )
     }
     val todos by vm.todos.collectAsState()

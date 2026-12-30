@@ -9,6 +9,33 @@ enum class LecturePlaybackPhase { IDLE, THINKING, SPEAKING, PAUSED, COMPLETED }
 
 object LecturePlaybackRules {
 
+    /**
+     * 0.4.61：板书讲到已生成内容末尾时的收尾状态。
+     *  - [finished]：全部分镜已生成（或示例课），可以展示「课堂小结」；
+     *  - [waitingForMore]：后续分镜还在后台生成，应显示「正在思考」并等待，不能提前出小结；
+     *  - [interrupted]：续写中断，显示继续生成入口。
+     */
+    data class BoardTail(
+        val finished: Boolean = false,
+        val waitingForMore: Boolean = false,
+        val interrupted: Boolean = false
+    )
+
+    fun boardTail(
+        cursor: Int,
+        lineCount: Int,
+        generationComplete: Boolean,
+        continuationError: String? = null,
+        demo: Boolean = false
+    ): BoardTail {
+        if (lineCount <= 0 || cursor < lineCount) return BoardTail()
+        return when {
+            generationComplete || demo -> BoardTail(finished = true)
+            !continuationError.isNullOrBlank() -> BoardTail(interrupted = true)
+            else -> BoardTail(waitingForMore = true)
+        }
+    }
+
     fun phase(
         everPlayed: Boolean,
         playing: Boolean,

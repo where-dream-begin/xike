@@ -9,12 +9,14 @@ import com.tomato.clock.data.repository.SleepRepository
 import com.tomato.clock.data.repository.StudyReportRepository
 import com.tomato.clock.data.repository.TodoRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Calendar
 
@@ -61,8 +63,17 @@ class DashboardViewModel(
     /** 0.4.48：前台应用使用时长（UsageStatsManager 查询放到 IO 线程，结果回填 StateFlow） */
     private val appUsageFlow = MutableStateFlow(AppUsageSnapshot())
 
+    /** 0.4.62：看板实时时钟——进行中的专注会话不需要等结束/切页，专注轴随时长实时刷新 */
+    private val clockTick = MutableStateFlow(0L)
+
     init {
         refreshAppUsage()
+        viewModelScope.launch {
+            while (isActive) {
+                delay(5_000L)
+                clockTick.value += 1L
+            }
+        }
     }
 
     fun refreshAppUsage() {
@@ -73,7 +84,7 @@ class DashboardViewModel(
         }
     }
 
-    val data: StateFlow<DashboardData> = combine(rawFlow, isMonthFlow, reportFlow, appUsageFlow) { raw, month, reports, usage ->
+    val data: StateFlow<DashboardData> = combine(rawFlow, isMonthFlow, reportFlow, appUsageFlow, clockTick) { raw, month, reports, usage, _ ->
         buildData(raw, month, reports, usage)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DashboardData(
         todayFocusMinutes = 0, weekPomodoroCount = 0, monthExpenseCents = 0,
@@ -115,7 +126,7 @@ class DashboardViewModel(
             todoCompletionRate = DashboardAggregator.todoCompletionRate(raw.todos, rangeStart, rangeEnd),
             sleepGoalRate = DashboardAggregator.sleepGoalRate(raw.logs, rangeStart, rangeEnd),
             monthBudgetLimitCents = raw.plans.firstOrNull { it.month == monthKey(nowMillis) }?.monthlyLimitCents ?: 0L,
-            todayTimeline = DashboardAggregator.todayTimeline(raw.sessions, raw.todos, todayStart),
+            todayTimeline = DashboardAggregator.todayTimeline(raw.sessions, raw.todos, todayStart, nowMillis),
             latestReport = reportBriefs.firstOrNull(),
             recentReports = reportBriefs.take(3),
             rangeStartMillis = rangeStart,

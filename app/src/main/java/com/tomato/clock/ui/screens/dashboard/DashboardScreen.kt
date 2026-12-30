@@ -221,8 +221,9 @@ private fun TodayFocusTimelineSection(items: List<FocusTimelineItem>) {
         InkSectionHead(
             title = "今日专注时间轴",
             trailing = {
+                val live = items.any { it.ongoing }
                 Text(
-                    text = "${items.size} 段 · ${items.sumOf { it.minutes }} 分钟",
+                    text = "${items.size} 段 · ${items.sumOf { it.minutes }} 分钟" + if (live) "（进行中实时计时）" else "",
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -240,14 +241,19 @@ private fun TodayFocusTimelineSection(items: List<FocusTimelineItem>) {
                     Column(Modifier.width(46.dp)) {
                         Text(fmt.format(Instant.ofEpochMilli(item.startAt)), fontSize = 12.sp, color = MaterialTheme.colorScheme.onBackground, fontWeight = FontWeight.SemiBold)
                         Text(
-                            if (item.endAt > item.startAt) fmt.format(Instant.ofEpochMilli(item.endAt)) else "进行中",
+                            when {
+                                item.ongoing -> "进行中"
+                                item.endAt > item.startAt -> fmt.format(Instant.ofEpochMilli(item.endAt))
+                                else -> "进行中"
+                            },
                             fontSize = 10.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Column(Modifier.width(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             Modifier.padding(top = 5.dp).size(8.dp).background(
-                                if (item.completed) InkTone.Accent else MaterialTheme.colorScheme.outline, RoundedCornerShape(50)
+                                if (item.completed || item.ongoing) InkTone.Accent else MaterialTheme.colorScheme.outline,
+                                RoundedCornerShape(50)
                             )
                         )
                         if (i != items.lastIndex) {
@@ -264,15 +270,20 @@ private fun TodayFocusTimelineSection(items: List<FocusTimelineItem>) {
                             )
                             InkTag(
                                 text = when {
+                                    item.ongoing -> "进行中"
                                     item.completed -> "完成"
                                     item.endAt <= item.startAt -> "进行中"
                                     else -> "未完成"
                                 },
-                                kind = if (item.completed) InkToneKind.Success else InkToneKind.Neutral
+                                kind = when {
+                                    item.completed -> InkToneKind.Success
+                                    item.ongoing -> InkToneKind.Accent
+                                    else -> InkToneKind.Neutral
+                                }
                             )
                         }
                         Text(
-                            text = "${item.subject} · ${item.minutes} 分钟",
+                            text = "${item.subject} · " + if (item.ongoing) "已专注 ${item.minutes} 分钟" else "${item.minutes} 分钟",
                             fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }

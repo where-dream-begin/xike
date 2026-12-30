@@ -238,7 +238,9 @@ private fun TomatoApp() {
             settingsRepository = container.settingsRepository,
             sleepRepository = container.pomodoroContainer.sleepRepository,
             assistant = ReviewAssistant(container.aiClient),
-            now = { System.currentTimeMillis() }
+            now = { System.currentTimeMillis() },
+            // 0.4.63：复盘生成的行动规则写入长期记忆，下次 AI 规划待办自动参考
+            memoryRepository = container.aiMemoryRepository
         )
     }
     val reviewState by reviewVm.reviewState.collectAsState()
@@ -250,7 +252,9 @@ private fun TomatoApp() {
             engine = PomodoroEngine { System.currentTimeMillis() },
             stateUpdater = container.stateUpdater,
             todoRepository = container.pomodoroContainer.todoRepository,
-            workspaceArchiver = container.todoWorkspaceArchiver
+            workspaceArchiver = container.todoWorkspaceArchiver,
+            // 0.4.63：待办计时完成/提前结束时弹出 AI 教练复盘（修复计时完成后不显示复盘）
+            onReviewTriggered = { todoId -> reviewVm.startReview(todoId) }
         )
     }
     // 0.4.37：把共享 VM 注册给 AI 工具（start_todo / stop_todo / start_study / stop_study）

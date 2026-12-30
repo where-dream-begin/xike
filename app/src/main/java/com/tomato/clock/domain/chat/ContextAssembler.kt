@@ -3,6 +3,7 @@ package com.tomato.clock.domain.chat
 import com.tomato.clock.data.db.NotePhotoEntity
 import com.tomato.clock.data.db.WorkspaceDocEntity
 import com.tomato.clock.data.repository.AiMemoryRepository
+import com.tomato.clock.domain.analyze.ActionRuleStore
 import com.tomato.clock.data.repository.BudgetRepository
 import com.tomato.clock.data.repository.ChatRepository
 import com.tomato.clock.data.repository.ChatScope
@@ -117,6 +118,12 @@ class ContextAssembler(
         // 0.4.10：把实时重建的用户画像带给总管家（与待办 AI 同一份模型）
         val userExtra = userStateExtra()
         if (userExtra.isNotBlank()) sb.append("\n【用户画像 · 实时】").append(userExtra)
+        // 0.4.63：复盘沉淀的行动规则 → 下次待办规划 / 对话规划自动参考
+        val actionRules = ActionRuleStore.loadRules(memoryRepository)
+        if (actionRules.isNotEmpty()) {
+            sb.append("\n【历史复盘行动规则】")
+            actionRules.forEachIndexed { i, rule -> sb.append("\n${i + 1}. ${rule.take(120)}") }
+        }
 
         sb.append(globalIndexText())
         return sb.toString()

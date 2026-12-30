@@ -66,6 +66,7 @@ import com.tomato.clock.domain.lecture.LectureCue
 import com.tomato.clock.domain.lecture.LectureCueSplitter
 import com.tomato.clock.domain.lecture.LectureLesson
 import com.tomato.clock.domain.lecture.LectureMark
+import com.tomato.clock.domain.lecture.LecturePlaybackRules
 import com.tomato.clock.domain.lecture.LectureProblem
 import com.tomato.clock.domain.lecture.LectureStep
 import com.tomato.clock.domain.lecture.LectureTutorTurn
@@ -183,6 +184,12 @@ internal fun LectureBoardView(
     tutorTurns: List<LectureTutorTurn>,
     tutorBusy: Boolean = false,
     tutorError: String? = null,
+    /** 0.4.61：后续分镜是否已全部生成；false 时讲完当前已生成内容要停在「正在思考」 */
+    generationComplete: Boolean = true,
+    generatedSteps: Int = lesson.steps.size,
+    plannedSteps: Int = maxOf(lesson.outline.size, lesson.steps.size),
+    continuationError: String? = null,
+    onResume: () -> Unit = {},
     onAskStep: (Int) -> Unit,
     onOpenTeachBack: () -> Unit,
     onOpenInsight: () -> Unit,
@@ -191,7 +198,8 @@ internal fun LectureBoardView(
     val p = rememberGlassPalette()
     val context = LocalContext.current
     val steps = lesson.steps
-    val lines = remember(lesson.createdAt) { buildBoardLines(lesson) }
+    // 0.4.61：边讲边写时后续分镜会分批到达，steps 变化必须重建时间轴（之前只按 createdAt 缓存会停在旧步骤）
+    val lines = remember(lesson.createdAt, lesson.steps) { buildBoardLines(lesson) }
     val warmups = remember(lesson.createdAt, lesson.warmups, lesson.quickChecks) {
         LectureWarmupRules.resolve(lesson)
     }
@@ -212,6 +220,9 @@ internal fun LectureBoardView(
     // 已经发起过朗读的 cursor，避免首句被重复 speak 打断
     var spokenCursor by remember(lesson.createdAt) { mutableIntStateOf(-1) }
     var replayTick by remember(lesson.createdAt) { mutableIntStateOf(0) }
+    // 0.4.61：讲完已生成内容时是否正等待后续分镜；新分镜到达后自动接着讲
+    var waitingMore by remember(lesson.createdAt) { mutableStateOf(false) }
+    var resumeKey by remember(lesson.createdAt) { mutableIntStateOf(0) }
     var ttsReady by remember { mutableStateOf<Boolean?>(null) }
     var speechUnavailable by remember { mutableStateOf(false) }
     val narrator = remember { LectureNarrator(context) }
@@ -231,19 +242,32 @@ internal fun LectureBoardView(
     var viewportHeight by remember(lesson.createdAt) { mutableIntStateOf(0) }
     var followUpTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
     var summaryTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
+    var thinkingTop by remember(lesson.createdAt) { mutableIntStateOf(-1) }
     val density = LocalDensity.current
 
     val currentLine = lines.getOrNull(cursor)
     val currentStep = currentLine?.step ?: (steps.size - 1).coerceAtLeast(0)
-    val finished = lines.isNotEmpty() && cursor >= lines.size
+    // 0.4.61：讲完已生成内容但后台还在写后续分镜 → 停在「正在思考」，不再提前蹦出课堂小结
+    val tail = LecturePlaybackRules.boardTail(
+        cursor = cursor,
+        lineCount = lines.size,
+        generationComplete = generationComplete,
+        continuationError = continuationError,
+        demo = lesson.demo
+    )
+    val finished = tail.finished
+    val waitingForMore = tail.waitingForMore
+    val interrupted = tail.interrupted
     val revealed = when {
         lines.isEmpty() -> 0
         !boardReady -> 0
-        finished -> steps.size
+        finished || interrupted -> steps.size
         else -> currentStep + 1
     }
     val currentVisual = steps.getOrNull(currentStep)?.visual
-    val visualForStage = currentVisual?.takeIf { boardReady && !finished && canRenderLectureVisual(it) }
+    val visualForStage = currentVisual?.takeIf {
+        boardReady && !finished && !waitingForMore && !interrupted && canRenderLectureVisual(it)
+    }
     val hasVisual = visualForStage != null
 
     // 0.4.53：原题题干上的手写圈画——按讲解进度逐步出现（讲过的批注留在题面上）
@@ -257,7 +281,7 @@ internal fun LectureBoardView(
     val problemMarks = remember(problemMarksWithLine) { problemMarksWithLine.map { it.first } }
     val activeProblemMarkCount = when {
         !boardReady -> 0
-        finished -> problemMarks.size
+        finished || interrupted -> problemMarks.size
         else -> problemMarksWithLine.count { it.second <= cursor }
     }
 
@@ -311,7 +335,7 @@ internal fun LectureBoardView(
     }
 
     // 一句一句自动推进：云端 TTS 优先（失败回退系统 TTS）+ 板书逐字写出
-    LaunchedEffect(cursor, playing, speed, boardReady, replayTick) {
+    LaunchedEffect(cursor, playing, speed, boardReady, replayTick, resumeKey) {
         if (!playing || !boardReady) return@LaunchedEffect
         val line = lines.getOrNull(cursor) ?: return@LaunchedEffect
         narrator.speed = speed
@@ -365,10 +389,35 @@ internal fun LectureBoardView(
             cursor += 1
             typed = 0
         } else {
-            // 0.4.53：最后一句讲完进入「课堂小结」，显示关键方法与全课归纳
+            // 0.4.61：讲完当前已生成内容；若后续分镜还在写，先停在「正在思考」，写完自动接着讲
             playing = false
             typed = 0
             cursor = lines.size
+            waitingMore = !generationComplete && !lesson.demo
+        }
+    }
+
+    // 0.4.61：后台续写的新分镜到达 → 自动接着讲下一句（不用用户手动点播放）
+    LaunchedEffect(lines.size, generationComplete) {
+        if (waitingMore && cursor < lines.size && !finished) {
+            waitingMore = false
+            typed = 0
+            if (!playing) playing = true
+            resumeKey += 1
+        }
+        if (finished || interrupted) waitingMore = false
+    }
+
+    // 0.4.61：等待后续分镜 / 续写中断时，把「正在思考」提示卡滚进视野
+    LaunchedEffect(waitingForMore, interrupted, thinkingTop) {
+        if (!waitingForMore && !interrupted) return@LaunchedEffect
+        delay(220)
+        withFrameNanos { }
+        val top = thinkingTop
+        if (top >= 0) {
+            runCatching {
+                scroll.animateScrollTo(adjustedScrollTarget((top - with(density) { 10.dp.roundToPx() }).coerceAtLeast(0)))
+            }
         }
     }
 
@@ -492,7 +541,11 @@ internal fun LectureBoardView(
 
                 // 进度标题：随页面一起滑动
                 Text(
-                    if (steps.isEmpty()) "板书讲解" else "第 ${revealed.coerceIn(1, steps.size)}/${steps.size} 步",
+                    when {
+                        steps.isEmpty() -> "板书讲解"
+                        waitingForMore -> "第 ${revealed.coerceIn(1, steps.size)}/${plannedSteps.coerceAtLeast(steps.size)} 步 · 正在等后续分镜"
+                        else -> "第 ${revealed.coerceIn(1, steps.size)}/${steps.size} 步"
+                    },
                     fontSize = 12.sp,
                     color = p.muted
                 )
@@ -560,6 +613,51 @@ internal fun LectureBoardView(
                             p = p,
                             onLineTop = { global, localY -> lineLocalTops[global] = localY }
                         )
+                    }
+                }
+            }
+
+            // 0.4.61：后续分镜还没写完时不提前出课堂小结——显示「正在思考」并等待自动续播
+            if (waitingForMore || interrupted) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .onGloballyPositioned { thinkingTop = it.positionInParent().y.toInt() }
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.chipFill)
+                        .border(1.dp, p.chipBorder, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (waitingForMore) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = p.accent
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            if (waitingForMore) "正在思考下一步…" else "后续分镜生成中断",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.text
+                        )
+                    }
+                    Text(
+                        if (waitingForMore) {
+                            val done = generatedSteps.coerceAtLeast(steps.size)
+                            val total = plannedSteps.coerceAtLeast(done)
+                            "已写好 $done/$total 步，老师在准备后面的分镜；准备好会自动接着讲。"
+                        } else {
+                            (continuationError ?: "后续分镜暂时没有生成成功").take(140)
+                        },
+                        fontSize = 11.5.sp,
+                        lineHeight = 18.sp,
+                        color = p.muted
+                    )
+                    if (interrupted) {
+                        GlassPillButton(text = "继续生成", onClick = onResume)
                     }
                 }
             }
@@ -699,6 +797,7 @@ internal fun LectureBoardView(
                         boardReady = false
                         playing = true
                         replayTick += 1
+                        waitingMore = false
                         animTop = -1
                         stepTops.clear()
                         lineLocalTops.clear()
@@ -722,6 +821,7 @@ internal fun LectureBoardView(
                             spokenCursor = -1
                             boardReady = false
                             replayTick += 1
+                            waitingMore = false
                             animTop = -1
                             playing = true
                         } else {
@@ -933,12 +1033,24 @@ private fun BoardStepBlock(
             ) {
                 if (step.formula.isNotBlank()) {
                     val formulaMarks = allStepMarks.filter { it.target == "formula" && it.text.isNotBlank() }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    var formulaOverflow by remember(step.formula) { mutableStateOf(false) }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("✎", fontSize = 10.5.sp, color = PencilPen)
                         Spacer(Modifier.width(4.dp))
                         Text("重点公式", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = PencilPen)
+                        // 0.4.60：公式超宽时提示可左右滑动查看
+                        if (formulaOverflow) {
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                "↔ 左右滑动",
+                                fontSize = 9.5.sp,
+                                color = PencilPen.copy(alpha = 0.82f),
+                                maxLines = 1
+                            )
+                        }
                     }
                     // 0.4.52：纯 LaTeX 核心公式按块级公式渲染（支持 \text{中文}，不再显示源码）
+                    // 0.4.60：超宽公式不折行不裁剪，放进横向滚动容器左右滑动查看
                     LatexMathText(
                         text = LatexHtml.formulaMarkdown(step.formula),
                         dark = p.isDark,
@@ -946,7 +1058,9 @@ private fun BoardStepBlock(
                         lineHeight = 24.sp,
                         modifier = Modifier.fillMaxWidth(),
                         marks = formulaMarks,
-                        activeMarkCount = formulaMarks.size
+                        activeMarkCount = formulaMarks.size,
+                        allowHorizontalScroll = true,
+                        onHorizontalOverflow = { formulaOverflow = it }
                     )
                 } else {
                     val boardMarks = allStepMarks.filter { it.target == "board" && it.text.isNotBlank() }

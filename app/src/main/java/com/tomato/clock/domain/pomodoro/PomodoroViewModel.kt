@@ -30,7 +30,9 @@ class PomodoroViewModel(
     private val autoTick: Boolean = false,
     /** 0.4.18：前台服务同步回调（页面注入）——后台自动进入下一轮时也能正确启停通知，不依赖专注页仍在前台 */
     private val startFocusForeground: ((Long, String, Boolean) -> Unit)? = null,
-    private val stopFocusForeground: (() -> Unit)? = null
+    private val stopFocusForeground: (() -> Unit)? = null,
+    /** 0.4.63：待办计时完成/提前结束待办时触发 AI 教练复盘（默认空实现） */
+    private val onReviewTriggered: (Long) -> Unit = {}
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PomodoroUiState())
@@ -172,6 +174,10 @@ class PomodoroViewModel(
                 }
                 _uiState.value = PomodoroUiState(focusCountToday = state.focusCountToday)
                 syncForeground(_uiState.value)
+                // 0.4.63：中途放弃待办专注 → 触发「未完成 / 多次受阻」复盘
+                if (state.phase == PomodoroPhase.FOCUS && state.todoId != null) {
+                    runCatching { onReviewTriggered(state.todoId) }
+                }
             } finally {
                 advancing = false
             }
@@ -214,6 +220,10 @@ class PomodoroViewModel(
                     focusCountToday = state.focusCountToday + if (counted) 1 else 0
                 )
                 syncForeground(_uiState.value)
+                // 0.4.63：非严格模式提前结束待办倒计时且计入专注 → 触发复盘
+                if (counted && state.todoId != null) {
+                    runCatching { onReviewTriggered(state.todoId) }
+                }
             } finally {
                 advancing = false
             }
@@ -254,6 +264,11 @@ class PomodoroViewModel(
                         todoRepository?.changeStatus(todo.id, status = 2, now = state.phaseEndAt)
                         emit(StateEvent.TodoCompleted(todoId = todo.id, subject = todo.subject, at = state.phaseEndAt))
                         runCatching { workspaceArchiver?.archive(todo.id, state.phaseEndAt) }
+                        // 0.4.63：待办计时完成并自动完成待办 → 触发 AI 教练复盘（修复此前不显示复盘）
+                        runCatching { onReviewTriggered(todo.id) }
+                    } else if (todo != null && todo.status != 2) {
+                        // 计时自然结束但待办未自动完成（关闭了自动完成开关）→ 进入「未完成」复盘场景
+                        runCatching { onReviewTriggered(todo.id) }
                     }
                     val total = maxOf(state.cycleTotal, todo?.cycleTotal ?: 0)
                     val groupId = state.cycleGroupId ?: todo?.cycleGroupId
@@ -328,4 +343,10 @@ object PomodoroFinishRules {
     const val MIN_COUNT_MILLIS: Long = 60_000L
 
     fun countsAsFocus(elapsedMs: Long): Boolean = elapsedMs >= MIN_COUNT_MILLIS
+
+    /**
+     * 0.4.62：非严格模式下待办倒计时允许提前结束（满 1 分钟计入今日待办时长，不足 1 分钟丢弃不计）；
+     * 严格模式仍按「放弃」处理，避免绕过严格约束。
+     */
+    fun earlyFinishAllowed(strictModeEnabled: Boolean): Boolean = !strictModeEnabled
 }

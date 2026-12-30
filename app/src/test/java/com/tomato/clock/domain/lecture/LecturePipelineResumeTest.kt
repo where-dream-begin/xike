@@ -75,7 +75,11 @@ class LecturePipelineResumeTest {
             }
             return when {
                 text.contains("【题目重写要求】") -> AiResult.Success(normalize)
-                text.contains("【分段输出") -> AiResult.Success(first)
+                text.contains("【第一级：只出整课大纲】") -> AiResult.Success(buildJsonObject {
+                    put("title", first["title"] ?: JsonPrimitive(""))
+                    put("outline", first["outline"] ?: JsonArray(emptyList()))
+                })
+                text.contains("【分段输出·第二级") -> AiResult.Success(first)
                 text.contains("继续写同一节") -> { continueCalls++; continueBlock(request, continueCalls) }
                 else -> AiResult.Failure.Parse("unexpected prompt")
             }
@@ -147,8 +151,8 @@ class LecturePipelineResumeTest {
         assertEquals("写分镜（已完成 3 步）", cp.resumeLabel)
         assertEquals(3, cp.lesson?.steps?.size)
         val afterFirst = fake.requests.size
-        // 0.4.17：续写失败会自动重试一次，所以是 normalize + first segment + 2 次失败的续写请求
-        assertEquals(4, afterFirst)
+        // 0.4.59：normalize + 大纲 + 第 1 步（fake 一次返回 3 步）+ 2 次失败的续写请求
+        assertEquals(5, afterFirst)
 
         failContinuation = false
         val events = mutableListOf<LectureEvent>()

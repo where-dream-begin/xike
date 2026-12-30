@@ -117,8 +117,14 @@ class AiClientImpl(
     /** 0.2.9：不支持 tools 参数的 provider/model（首次 400 后记住，避免每次都多打一次请求） */
     private val nativeSearchUnsupported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    /** 0.4.55：不支持 response_format=json_schema 的 provider/model（首次 400 后记住，退回 json_object） */
+    /** 0.4.55：不支持 response_format=json_schema 的 provider/model（首次 400/422 后记住，退回 json_object） */
     private val jsonSchemaUnsupported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** 0.4.71：连 json_object 也不支持的 provider/model（如部分推理模型/网关），退回不带 response_format 纯文本 JSON */
+    private val jsonObjectUnsupported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** 0.4.71：不接受 stream_options 的网关（422/400），退回不带 stream_options 的流式请求 */
+    private val streamOptionsUnsupported = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     override fun setModelOverride(model: String?) {
         modelOverride = model?.trim()?.takeIf { it.isNotEmpty() }
@@ -405,30 +411,44 @@ class AiClientImpl(
     }
 
     /**
-     * 2026-12-27 0.2.9：提供商开启「原生联网」时，请求体带 tools:[{type:"web_search"}]；
-     * 网关不认识该字段会回 400 —— 自动退回不带 tools 的纯文本协议，并记住这组 provider/model 不再尝试。
+     * 0.4.71：请求体兼容降级链（非流式）——
+     * 原生联网 tools → 去 tools；json_schema → json_object → 完全不传 response_format。
+     * 400 与 422 都视为「该字段不被支持」逐级降级并记住，避免 DeepSeek 等厂商/网关首请求直接失败。
+     * 推理模型（deepseek-reasoner / R1 / o 系列）从一开始就不带 response_format 与 tools。
      */
     private fun executeOnce(request: ChatRequest, candidate: AiCandidate): AiResult<ChatResponse> {
         val nativeKey = "${candidate.providerId}/${candidate.model}"
-        val useNative = candidate.nativeSearch && !nativeSearchUnsupported.contains(nativeKey)
-        val schemaActive = request.jsonMode && request.jsonSchema != null && !jsonSchemaUnsupported.contains(nativeKey)
-        var effective = if (schemaActive) request else if (request.jsonSchema != null) request.copy(jsonSchema = null) else request
-        var (code, result) = postChat(effective, candidate, useNative)
-        // 0.4.55：网关不认 json_schema 时退回 json_object 并记住，避免每次多打一次 400
-        if (schemaActive && code == 400) {
-            jsonSchemaUnsupported += nativeKey
-            Log.w("AiClient", "JSON Schema 结构化输出不被支持（$nativeKey），降级为 json_object")
-            effective = effective.copy(jsonSchema = null)
-            val again = postChat(effective, candidate, useNative)
-            code = again.first
-            result = again.second
+        val reasoning = AiVendorCompat.isReasoningModel(candidate.model)
+        var useNative = candidate.nativeSearch && !reasoning && !nativeSearchUnsupported.contains(nativeKey)
+        var useSchema = request.jsonMode && request.jsonSchema != null && !reasoning && !jsonSchemaUnsupported.contains(nativeKey)
+        var useJsonObj = request.jsonMode && !useSchema && !reasoning && !jsonObjectUnsupported.contains(nativeKey)
+        while (true) {
+            val effective = request.copy(
+                jsonMode = useSchema || useJsonObj,
+                jsonSchema = if (useSchema) request.jsonSchema else null
+            )
+            val (code, result) = postChat(effective, candidate, useNative)
+            if (!AiVendorCompat.isParamReject(code)) return result
+            when {
+                useNative -> {
+                    useNative = false
+                    nativeSearchUnsupported += nativeKey
+                    Log.w("AiClient", "原生联网不被支持（$nativeKey，HTTP $code），改为纯文本协议")
+                }
+                useSchema -> {
+                    useSchema = false
+                    useJsonObj = true
+                    jsonSchemaUnsupported += nativeKey
+                    Log.w("AiClient", "JSON Schema 结构化输出不被支持（$nativeKey，HTTP $code），降级为 json_object")
+                }
+                useJsonObj -> {
+                    useJsonObj = false
+                    jsonObjectUnsupported += nativeKey
+                    Log.w("AiClient", "json_object 不被支持（$nativeKey，HTTP $code），降级为普通 JSON 文本")
+                }
+                else -> return result
+            }
         }
-        if (useNative && code == 400) {
-            nativeSearchUnsupported += nativeKey
-            Log.w("AiClient", "原生联网不被支持（$nativeKey），改为纯文本协议")
-            return postChat(effective, candidate, nativeSearch = false).second
-        }
-        return result
     }
 
     private fun postChat(
@@ -436,9 +456,12 @@ class AiClientImpl(
         candidate: AiCandidate,
         nativeSearch: Boolean
     ): Pair<Int, AiResult<ChatResponse>> {
-        val body = buildRequestJson(request, candidate.model, stream = false, nativeSearch = nativeSearch).toString()
+        val body = buildRequestJson(
+            request, candidate.model, stream = false, nativeSearch = nativeSearch,
+            dropTemperature = AiVendorCompat.isReasoningModel(candidate.model)
+        ).toString()
         val httpRequest = Request.Builder()
-            .url("${candidate.baseUrl}/chat/completions")
+            .url(AiVendorCompat.chatCompletionsUrl(candidate.baseUrl))
             .header("Authorization", "Bearer ${candidate.apiKey}")
             .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
@@ -506,12 +529,21 @@ class AiClientImpl(
         onEvent: suspend (AiStreamEvent) -> Unit
     ): AiResult<ChatResponse> {
         val nativeKey = "${candidate.providerId}/${candidate.model}"
-        val useNative = candidate.nativeSearch && !nativeSearchUnsupported.contains(nativeKey)
-        val schemaActive = request.jsonMode && request.jsonSchema != null && !jsonSchemaUnsupported.contains(nativeKey)
-        val effective = if (schemaActive) request else if (request.jsonSchema != null) request.copy(jsonSchema = null) else request
-        val body = buildRequestJson(effective, candidate.model, stream = true, nativeSearch = useNative).toString()
+        val reasoning = AiVendorCompat.isReasoningModel(candidate.model)
+        val useNative = candidate.nativeSearch && !reasoning && !nativeSearchUnsupported.contains(nativeKey)
+        val schemaActive = request.jsonMode && request.jsonSchema != null && !reasoning && !jsonSchemaUnsupported.contains(nativeKey)
+        val jsonObjActive = request.jsonMode && !schemaActive && !reasoning && !jsonObjectUnsupported.contains(nativeKey)
+        val useStreamOptions = !streamOptionsUnsupported.contains(nativeKey)
+        val effective = request.copy(
+            jsonMode = schemaActive || jsonObjActive,
+            jsonSchema = if (schemaActive) request.jsonSchema else null
+        )
+        val body = buildRequestJson(
+            effective, candidate.model, stream = true, nativeSearch = useNative,
+            dropTemperature = reasoning, includeStreamOptions = useStreamOptions
+        ).toString()
         val httpRequest = Request.Builder()
-            .url("${candidate.baseUrl}/chat/completions")
+            .url(AiVendorCompat.chatCompletionsUrl(candidate.baseUrl))
             .header("Authorization", "Bearer ${candidate.apiKey}")
             .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
@@ -564,17 +596,38 @@ class AiClientImpl(
         } finally {
             cancelHandle?.dispose()
         }
-        // 0.4.55/0.4.56：流式请求同样支持 JSON Schema，不支持时退回 json_object 并记住
-        if (schemaActive && result is AiResult.Failure.Network && result.cause.message == "HTTP 400") {
-            jsonSchemaUnsupported += nativeKey
-            Log.w("AiClient", "stream JSON Schema 不被支持（$nativeKey），降级为 json_object")
-            return executeStreamOnce(effective.copy(jsonSchema = null), candidate, onEvent)
-        }
-        // 网关不认识 tools 参数时回退一次（并记住这组 provider/model）
-        if (useNative && result is AiResult.Failure.Network && result.cause.message == "HTTP 400") {
-            nativeSearchUnsupported += nativeKey
-            Log.w("AiClient", "stream 原生联网不被支持（$nativeKey），改为纯文本协议")
-            return executeStreamOnce(effective, candidate, onEvent)
+        // 0.4.71：流式同样逐级降级——tools → json_schema → json_object → 无 response_format → 去 stream_options；
+        // 400 与 422（FastAPI/Rust 校验风格，如 unknown variant `web_search`）都算参数被拒，并记住避免重复失败
+        if (result is AiResult.Failure.Network) {
+            val code = when (result.cause.message) {
+                "HTTP 400" -> 400
+                "HTTP 422" -> 422
+                else -> -1
+            }
+            if (AiVendorCompat.isParamReject(code)) {
+                when {
+                    useNative -> {
+                        nativeSearchUnsupported += nativeKey
+                        Log.w("AiClient", "stream 原生联网不被支持（$nativeKey，HTTP $code），改为纯文本协议")
+                        return executeStreamOnce(effective, candidate, onEvent)
+                    }
+                    schemaActive -> {
+                        jsonSchemaUnsupported += nativeKey
+                        Log.w("AiClient", "stream JSON Schema 不被支持（$nativeKey，HTTP $code），降级为 json_object")
+                        return executeStreamOnce(effective.copy(jsonSchema = null), candidate, onEvent)
+                    }
+                    jsonObjActive -> {
+                        jsonObjectUnsupported += nativeKey
+                        Log.w("AiClient", "stream json_object 不被支持（$nativeKey，HTTP $code），降级为普通 JSON 文本")
+                        return executeStreamOnce(effective.copy(jsonMode = false, jsonSchema = null), candidate, onEvent)
+                    }
+                    useStreamOptions -> {
+                        streamOptionsUnsupported += nativeKey
+                        Log.w("AiClient", "stream stream_options 不被支持（$nativeKey，HTTP $code），去掉后重试")
+                        return executeStreamOnce(effective, candidate, onEvent)
+                    }
+                }
+            }
         }
         return result
     }
@@ -661,11 +714,15 @@ class AiClientImpl(
         request: ChatRequest,
         model: String,
         stream: Boolean = false,
-        nativeSearch: Boolean = false
+        nativeSearch: Boolean = false,
+        /** 0.4.71：推理模型（DeepSeek reasoner / o 系列等）不支持 temperature，直接不传 */
+        dropTemperature: Boolean = false,
+        /** 0.4.71：网关不接受 stream_options 时去掉，避免 400/422 */
+        includeStreamOptions: Boolean = true
     ): kotlinx.serialization.json.JsonObject =
         buildJsonObject {
             put("model", model)
-            put("temperature", request.temperature)
+            if (!dropTemperature) put("temperature", request.temperature)
             put("max_tokens", request.maxTokens)
             put("messages", buildJsonArray {
                 request.messages.forEach { add(buildMessageJson(it)) }
@@ -693,7 +750,9 @@ class AiClientImpl(
             }
             if (stream) {
                 put("stream", true)
-                put("stream_options", buildJsonObject { put("include_usage", true) })
+                if (includeStreamOptions) {
+                    put("stream_options", buildJsonObject { put("include_usage", true) })
+                }
             }
         }
 

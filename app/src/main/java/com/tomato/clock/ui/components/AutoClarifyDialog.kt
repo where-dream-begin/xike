@@ -31,6 +31,7 @@ import com.tomato.clock.domain.clarify.ClarifyEngine
 import com.tomato.clock.domain.clarify.ClarifyScene
 import com.tomato.clock.domain.clarify.ClarifyState
 import com.tomato.clock.domain.clarify.ClarifyTrigger
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
@@ -52,18 +53,43 @@ fun AutoClarifyDialog(
     val scope = rememberCoroutineScope()
     var state by remember { mutableStateOf(ClarifyState(scene = scene, maxRounds = 2)) }
     var busy by remember { mutableStateOf(false) }
+    /** 0.4.72：在飞的追问请求；用户跳过/关闭时取消，避免白等模型出题 */
+    var askJob by remember { mutableStateOf<Job?>(null) }
+    /** 只允许结束一次（跳过与模型晚到的 onProceed 竞争时不会重复发送） */
+    var finished by remember { mutableStateOf(false) }
+
+    fun cancelAsk() {
+        askJob?.cancel()
+        askJob = null
+    }
+
+    /** 用户认为信息已足够 / 关闭弹窗：立即按原文执行，不等模型返回提问 */
+    fun skipWithOriginal() {
+        if (finished) return
+        finished = true
+        cancelAsk()
+        onProceed(originalInput)
+    }
 
     LaunchedEffect(Unit) {
-        busy = true
-        val next = state.withDecision(engine.ask(scene, topic, context, state))
-        state = next
-        busy = false
-        // AI 判定信息已足够：不打扰，直接执行原动作
-        if (next.finished) onProceed(originalInput)
+        if (finished) return@LaunchedEffect
+        askJob = scope.launch {
+            busy = true
+            val next = state.withDecision(engine.ask(scene, topic, context, state))
+            if (finished) return@launch
+            state = next
+            busy = false
+            // AI 判定信息已足够：不打扰，直接执行原动作
+            if (next.finished) {
+                finished = true
+                onProceed(originalInput)
+            }
+        }
     }
 
     AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
+        // 0.4.72：点外部/返回键等同「信息够了，直接忽略」，等待出题时也可直接跳过
+        onDismissRequest = { skipWithOriginal() },
         title = { Text("先确认几件事", fontWeight = FontWeight.Bold) },
         text = {
             Column(
@@ -71,7 +97,8 @@ fun AutoClarifyDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
-                    "信息不太全，先补两句会让结果更准（最多 ${state.maxRounds} 轮）。",
+                    if (busy) "信息不太全，AI 正在想还要问什么。如果你觉得信息已经够了，可直接点「信息够了，直接回答」跳过，无需等待。"
+                    else "信息不太全，先补两句会让结果更准（最多 ${state.maxRounds} 轮）；觉得够了也可以直接跳过。",
                     fontSize = 12.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (busy) {
@@ -119,23 +146,29 @@ fun AutoClarifyDialog(
             TextButton(
                 enabled = state.allAnswered && !busy,
                 onClick = {
-                    scope.launch {
+                    cancelAsk()
+                    askJob = scope.launch {
                         busy = true
                         val committed = state.commitRound()
                         val decision = engine.ask(scene, topic, context, committed)
+                        if (finished) return@launch
                         val next = committed.withDecision(decision)
                         state = next
                         busy = false
                         // 判定足够 / 轮数用尽 → 带着补充信息执行原动作
-                        if (next.finished) onProceed(ClarifyTrigger.enrich(originalInput, next))
+                        if (next.finished) {
+                            finished = true
+                            onProceed(ClarifyTrigger.enrich(originalInput, next))
+                        }
                     }
                 }
             ) { Text("继续") }
         },
         dismissButton = {
             Row {
-                TextButton(enabled = !busy, onClick = { onProceed(originalInput) }) { Text("不用补充") }
-                TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") }
+                // 0.4.72：不随 busy 禁用——等待出题时也可一键忽略，直接按原文回答
+                TextButton(onClick = { skipWithOriginal() }) { Text("信息够了，直接回答") }
+                TextButton(onClick = { cancelAsk(); onDismiss() }) { Text("取消") }
             }
         }
     )

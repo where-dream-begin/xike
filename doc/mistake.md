@@ -1293,3 +1293,8 @@ easoningTokens；全量单测 515/515 通过。
 - **现象**：跨待办空间引用进来的资料在部分场景下内容不完整或与源文档后续修改不一致，各模块（todospace 抽屉、我的文件、AI 上下文）看到的不是同一份内容。
 - **根因**：① 引用拷贝与判重逻辑散落在 ChatScreen 界面层，用 4000 字预览内容兜底、按来源文案字符串判重；② `readFullContent` 与备份导出分段用 Kotlin `String.length`（UTF-16 单元）推进 SQLite `substr`（按码点计数）偏移，含 emoji 等增补字符时跳读/截断；③ 引用副本只是静态快照，源文档编辑后副本不更新。
 - **解决**：Room v16 为 `workspace_docs` 增加 `refDocId`（MIGRATION_15_16 + 备份 DTO/Mapper 同步）；仓储新增 `copyReferenceToTodo`（整篇分段读全文、按 `refDocId` 判重、写入来源链接并返回 Ok/Duplicate/SourceMissing），ChatScreen 只负责展示结果；`editDocument` 后 `syncReferenceCopies` 把标题/正文/标签同步到所有引用副本；分段读取改按 `codePointCount` 推进；文件详情对话框展示「引用自」来源。
+
+## E-243（P0）：默认厂商模型 API 请求失败，DeepSeek 系网关返回 HTTP 422 未触发降级（已解决，0.4.71）
+- **现象**：配置 DeepSeek 等默认厂商后，智能管家 / 待办对话请求 AI 全部提示「这次没连上 AI，已切换本地模式」；真机日志：`http 422 body={"error":{"message":"Failed to deserialize the JSON body into the target type: tools[0].type: unknown variant \`web_search\`, expected \`function\` ..."}}`。
+- **根因**：① 提供商开启「原生联网」时请求体带 `tools:[{type:"web_search"}]`，该网关不支持此字段且按 FastAPI/Rust 校验风格返回 **422**，而 `AiClient` 的自动降级只判断 `code == 400`，于是降级未触发直接失败；② json_schema / json_object / stream_options 被拒也只按 400 处理，且没有「完全不传 response_format」的兜底；③ 推理模型（deepseek-reasoner / R1 / o 系列）不支持 response_format 与 temperature，却仍按普通模型下发；④ Base URL 误粘 `/chat/completions` 时拼接会重复。
+- **解决**：`AiVendorCompat` 统一识别参数被拒（400/422）、归一化 Base URL、识别推理模型；`AiClient` 流式与非流式都改为逐级降级链（tools → json_schema → json_object → 无 response_format → 去 stream_options）并记忆不支持项；推理模型主动省略 response_format / temperature / tools；补充 5 组单测。

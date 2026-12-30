@@ -31,6 +31,36 @@ data class AiProvider(
     val modelCapabilities: Map<String, ModelCapabilities> = emptyMap()
 )
 
+/**
+ * 0.4.71：厂商兼容细则（纯函数，可单测）。不同厂商/网关对请求体字段的容忍度差异很大：
+ * - DeepSeek 推理模型（deepseek-reasoner / R1）与 OpenAI o 系列不支持 response_format / temperature；
+ * - 部分网关参数校验失败返回的是 HTTP 422 而不是 400（如 tools 出现未知 variant、response_format 不支持）；
+ * - 模型地址可能被用户粘成带 /chat/completions 的完整端点，拼接时会重复。
+ */
+object AiVendorCompat {
+    private val O_SERIES = Regex("(^|[/_:\\-])(o1|o3|o4)([/_:\\-]|$)")
+    private val R1 = Regex("(^|[/_:\\-])r1([/_:\\-]|$)")
+
+    /** 推理模型：默认不支持 response_format / temperature，也不主动带原生联网 tools */
+    fun isReasoningModel(model: String): Boolean {
+        val m = model.trim().lowercase()
+        if (m.isEmpty()) return false
+        return m.contains("reasoner") || m.contains("deepseek-r1") || m.contains("qwq") ||
+            O_SERIES.containsMatchIn(m) || R1.containsMatchIn(m)
+    }
+
+    /** 网关参数被拒：400 或 422（FastAPI/Rust 校验风格）都值得降级重试 */
+    fun isParamReject(code: Int): Boolean = code == 400 || code == 422
+
+    /** 归一化 Base URL：去首尾空白与末尾斜杠；误粘完整 /chat/completions 时截回根地址 */
+    fun normalizeBaseUrl(raw: String): String =
+        raw.trim().trimEnd('/')
+            .removeSuffix("/chat/completions")
+            .trimEnd('/')
+
+    fun chatCompletionsUrl(baseUrl: String): String = normalizeBaseUrl(baseUrl) + "/chat/completions"
+}
+
 /** 一次实际请求的候选（provider + 模型 + Key） */
 data class AiCandidate(
     val providerId: String,
@@ -99,7 +129,7 @@ object ProviderPool {
             id = id,
             name = provider.name.trim().ifBlank { id },
             protocol = provider.protocol.ifBlank { "openai" },
-            baseUrl = provider.baseUrl.trim().trimEnd('/'),
+            baseUrl = AiVendorCompat.normalizeBaseUrl(provider.baseUrl),
             models = cleanedModels,
             modelCapabilities = provider.modelCapabilities.filterKeys { it in cleanedModels }
         )
@@ -191,7 +221,7 @@ object ProviderPool {
             AiProvider(
                 id = LEGACY_ID,
                 name = "默认提供商",
-                baseUrl = legacyBaseUrl.trim().trimEnd('/'),
+                baseUrl = AiVendorCompat.normalizeBaseUrl(legacyBaseUrl),
                 models = models
             )
         )

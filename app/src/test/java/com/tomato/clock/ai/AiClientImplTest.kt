@@ -9,8 +9,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.SocketPolicy
@@ -720,6 +722,143 @@ class AiClientImplTest {
         client.complete(userRequest())
 
         assertTrue(!server.takeRequest().body.readUtf8().contains("web_search"))
+    }
+
+    // ———————— 0.4.71 默认厂商兼容（DeepSeek 为首）：422 降级 / 推理模型 / 地址归一化 ————————
+
+    private suspend fun enableProvider(id: String, model: String, nativeSearch: Boolean = false) {
+        repository.setProviders(
+            listOf(
+                AiProvider(
+                    id = id, name = id, baseUrl = server.url("/").toString(),
+                    models = listOf(model), nativeSearch = nativeSearch
+                )
+            )
+        )
+        repository.saveProviderKey(id, "sk-test-key")
+        repository.setAiEnabled(true)
+    }
+
+    @Test
+    fun nativeSearch_422DeepSeekGatewayFallsBackToPlainProtocol() = runTest {
+        enableProvider("deepseek", "deepseek-chat", nativeSearch = true)
+        // 真机实测：DeepSeek 系网关对未知 tools variant 返回 422 而非 400
+        server.enqueue(
+            MockResponse().setResponseCode(422).setBody(
+                """{"error":{"message":"Failed to deserialize the JSON body: tools[0].type: unknown variant `web_search`, expected `function`"}}"""
+            )
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"ok"}}]}""")
+        )
+
+        val result = client.complete(userRequest("你好"))
+
+        assertTrue(result is AiResult.Success)
+        val first = server.takeRequest().body.readUtf8()
+        val second = server.takeRequest().body.readUtf8()
+        assertTrue(first.contains("web_search"))
+        assertTrue(!second.contains("web_search"))
+        // 降级结果被记住：下一次请求不再带 tools
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"ok2"}}]}""")
+        )
+        assertTrue(client.complete(userRequest("再试一次")) is AiResult.Success)
+        assertTrue(!server.takeRequest().body.readUtf8().contains("web_search"))
+    }
+
+    @Test
+    fun deepseekReasoner_omitsResponseFormatTemperatureAndTools() = runTest {
+        enableProvider("deepseek", "deepseek-reasoner", nativeSearch = true)
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """{"choices":[{"message":{"content":"{\"say\":\"ok\"}","reasoning_content":"想一想"}}]}"""
+            )
+        )
+
+        val result = client.complete(
+            ChatRequest(
+                messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text("只输出 JSON"))),
+                jsonMode = true,
+                jsonSchema = buildJsonObject { put("type", "object") }
+            )
+        )
+
+        assertTrue(result is AiResult.Success)
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(!body.contains("response_format"))
+        assertTrue(!body.contains("temperature"))
+        assertTrue(!body.contains("web_search"))
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun jsonSchema_422LadderFallsBackToJsonObjectThenPlain() = runTest {
+        enableProvider("deepseek", "deepseek-chat")
+        server.enqueue(MockResponse().setResponseCode(422).setBody("""{"error":"unknown field json_schema"}"""))
+        server.enqueue(MockResponse().setResponseCode(422).setBody("""{"error":"response_format json_object unsupported"}"""))
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"{\"say\":\"ok\"}"}}]}""")
+        )
+
+        val result = client.complete(
+            ChatRequest(
+                messages = listOf(ChatMessage(ChatRole.USER, ChatContent.Text("只输出 JSON"))),
+                jsonMode = true,
+                jsonSchema = buildJsonObject { put("type", "object") }
+            )
+        )
+
+        assertTrue(result is AiResult.Success)
+        val r1 = server.takeRequest().body.readUtf8()
+        val r2 = server.takeRequest().body.readUtf8()
+        val r3 = server.takeRequest().body.readUtf8()
+        assertTrue(r1.contains("json_schema"))
+        assertTrue(r2.contains("json_object") && !r2.contains("json_schema"))
+        assertTrue(!r3.contains("response_format"))
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test
+    fun streamNativeSearch_422FallsBackToPlainProtocol() = runTest {
+        enableProvider("deepseek", "deepseek-chat", nativeSearch = true)
+        server.enqueue(
+            MockResponse().setResponseCode(422).setBody("""{"error":"tools[0].type: unknown variant web_search"}""")
+        )
+        val sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n"
+        server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "text/event-stream").setBody(sse))
+
+        val events = mutableListOf<AiStreamEvent>()
+        val result = client.completeStream(userRequest("你好")) { events.add(it) }
+
+        assertTrue(result is AiResult.Success)
+        val first = server.takeRequest().body.readUtf8()
+        val second = server.takeRequest().body.readUtf8()
+        assertTrue(first.contains("web_search"))
+        assertTrue(!second.contains("web_search"))
+        assertTrue(events.any { it is AiStreamEvent.Content && it.delta == "ok" })
+    }
+
+    @Test
+    fun vendorCompat_normalizesBaseUrlAndDetectsReasoningModels() {
+        assertEquals("https://api.deepseek.com/v1", AiVendorCompat.normalizeBaseUrl(" https://api.deepseek.com/v1/ "))
+        assertEquals(
+            "https://api.deepseek.com",
+            AiVendorCompat.normalizeBaseUrl("https://api.deepseek.com/chat/completions")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1/chat/completions",
+            AiVendorCompat.chatCompletionsUrl("https://api.deepseek.com/v1/")
+        )
+        assertTrue(AiVendorCompat.isReasoningModel("deepseek-reasoner"))
+        assertTrue(AiVendorCompat.isReasoningModel("deepseek-r1"))
+        assertTrue(AiVendorCompat.isReasoningModel("o3-mini"))
+        assertTrue(!AiVendorCompat.isReasoningModel("deepseek-chat"))
+        assertTrue(!AiVendorCompat.isReasoningModel("mimo-flash"))
+        assertTrue(!AiVendorCompat.isReasoningModel("gpt-4o"))
+        assertTrue(AiVendorCompat.isParamReject(400))
+        assertTrue(AiVendorCompat.isParamReject(422))
+        assertTrue(!AiVendorCompat.isParamReject(429))
     }
 
     // ———————— 2026-12-27 0.2.13 finish_reason（截断检测） ————————

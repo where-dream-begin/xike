@@ -709,6 +709,7 @@ internal fun LectureBoardView(
                             globalStart = stepStart[index] ?: 0,
                             cursor = cursor,
                             p = p,
+                            katexLines = index == currentStep,
                             onLineTop = { global, localY -> lineLocalTops[global] = localY }
                         )
                     }
@@ -1183,6 +1184,8 @@ private fun BoardStepBlock(
     globalStart: Int,
     cursor: Int,
     p: GlassPalette,
+    /** 0.4.73：只有正在讲的这一屏板书行才走 KaTeX（每个 KaTeX 块都是一个 WebView，全课都走会拖垮内存） */
+    katexLines: Boolean = false,
     onLineTop: (Int, Int) -> Unit = { _, _ -> }
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
@@ -1253,11 +1256,12 @@ private fun BoardStepBlock(
                 }
             }
             Box(
-                Modifier.fillMaxWidth().heightIn(min = 72.dp)
+                // 0.4.73：最小高度 72 → 96dp，底部留 14dp——大积分/大根号这类高公式不再从下缘被裁
+                Modifier.fillMaxWidth().heightIn(min = 96.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(p.codeFill)
                     .border(1.5.dp, PencilPenSoft.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
-                    .padding(horizontal = 11.dp, vertical = 10.dp)
+                    .padding(start = 11.dp, end = 11.dp, top = 10.dp, bottom = 14.dp)
             ) {
                 // 0.4.70：公式框只承载纯公式（块级 KaTeX 渲染），超宽可左右滑动
                 LatexMathText(
@@ -1305,9 +1309,25 @@ private fun BoardStepBlock(
             val lineMarks = line.marks.filter { m ->
                 m.text.isNotBlank() && findMarkRange(line.board, m) != null
             }
+            // 0.4.73：板书行里带 LaTeX（\frac、\sqrt、$…$ 等）时改走 KaTeX 渲染，
+            // 不再用纯文本 PencilText 把反斜杠命令原样露出来；非当前步为了省 WebView 用 MathPretty 转成可读文本
+            val hasTex = remember(line.board, katexLines) { katexLines && boardHasTex(line.board) }
             when {
                 global < cursor -> if (table != null) {
                     LectureBoardTable(rows = table, current = false, p = p, modifier = lineModifier)
+                } else if (hasTex) {
+                    LatexMathText(
+                        text = line.board,
+                        dark = p.isDark,
+                        fontSize = 12.sp,
+                        lineHeight = 19.sp,
+                        modifier = lineModifier.fillMaxWidth(),
+                        marks = lineMarks,
+                        activeMarkCount = lineMarks.size,
+                        allowHorizontalScroll = true,
+                        wrapText = true,
+                        inkColor = hexColor(p.text.copy(alpha = 0.9f))
+                    )
                 } else {
                     PencilText(
                         text = MathPretty.pretty(line.board),
@@ -1322,6 +1342,19 @@ private fun BoardStepBlock(
                 }
                 isCurrent -> if (table != null) {
                     LectureBoardTable(rows = table, current = true, p = p, modifier = lineModifier)
+                } else if (hasTex) {
+                    LatexMathText(
+                        text = line.board,
+                        dark = p.isDark,
+                        fontSize = 12.sp,
+                        lineHeight = 19.sp,
+                        modifier = lineModifier.fillMaxWidth(),
+                        marks = lineMarks,
+                        activeMarkCount = 0,
+                        allowHorizontalScroll = true,
+                        wrapText = true,
+                        inkColor = hexColor(p.accent)
+                    )
                 } else {
                     PencilText(
                         text = MathPretty.pretty(line.board),
@@ -1338,6 +1371,17 @@ private fun BoardStepBlock(
         }
     }
 }
+
+/** 0.4.73：板书行是否含需要 KaTeX 渲染的内容（LaTeX 命令 / 显式公式定界符）。 */
+internal fun boardHasTex(text: String): Boolean {
+    if (text.isBlank()) return false
+    if (text.contains('\\') || text.contains('$')) return true
+    return LatexHtml.containsMath(text)
+}
+
+/** 0.4.73：Compose Color → #RRGGBB（KaTeX 墨色覆盖用）。 */
+internal fun hexColor(c: Color): String =
+    "#" + Integer.toHexString((c.value shr 32).toInt() and 0xFFFFFF).padStart(6, '0')
 
 /**
  * 0.4.70：解析 cue.board 里的 Markdown 表格（| 列 | 列 | + | --- | --- | 分隔行 + 数据行）。

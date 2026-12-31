@@ -58,7 +58,9 @@ fun LatexMathText(
     allowHorizontalScroll: Boolean = false,
     /** 0.4.64：scrollX 混合模式——文本段落按容器宽折行，只有超宽公式撑开自然宽度供左右滑动 */
     wrapText: Boolean = false,
-    onHorizontalOverflow: (Boolean) -> Unit = {}
+    onHorizontalOverflow: (Boolean) -> Unit = {},
+    /** 0.4.73：覆盖墨色（如当前讲解行用强调色），null 用主题墨色 */
+    inkColor: String? = null
 ) {
     val density = LocalDensity.current
     val scale = density.fontScale
@@ -70,7 +72,7 @@ fun LatexMathText(
 
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val maxW = maxWidth
-        val html = remember(text, dark, fontSize, lineHeight, scale, marks, allowHorizontalScroll, wrapText, maxW) {
+        val html = remember(text, dark, fontSize, lineHeight, scale, marks, allowHorizontalScroll, wrapText, maxW, inkColor) {
             LatexHtml.page(
                 text = text,
                 dark = dark,
@@ -78,7 +80,8 @@ fun LatexMathText(
                 lineHeightPx = lineHeight.value * scale,
                 marks = marks,
                 scrollX = allowHorizontalScroll,
-                wrapWidthPx = if (wrapText) maxW.value else 0f
+                wrapWidthPx = if (wrapText) maxW.value else 0f,
+                inkOverride = inkColor
             )
         }
         // 0.4.64：切换内容时高度清零，不再沿用旧公式/旧步骤的容器高度（避免白闪与连续跳变）

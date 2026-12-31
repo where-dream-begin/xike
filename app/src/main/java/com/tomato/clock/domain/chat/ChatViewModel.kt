@@ -543,47 +543,32 @@ class ChatViewModel(
     }
 
     /** 0.2.16：正文像「我先去查清单」的承诺句，但整条回复没有任何可执行 [TOOL] 调用 */
-    private val TOOL_PREAMBLE_VERB_NOUN = Regex(
-        """(?:我先|让我|我来|接下来|下面|先)[^。！？\n]{0,30}?""" +
-            """(?:拉取|拉出来|拉出|拉|获取|查询|查看|读取|列出|核对|检查|调取|取回|检索|查|看|找)""" +
-            """[^。！？\n]{0,30}?(?:待办|清单|明细|详情|细节|资料|数据|列表|记录|笔记|日程|记忆|历史)"""
+    /** 0.4.73：模型只说不做时的确定性兜底——用户要讲题就直接开讲题页，不再让回合空转 */
+    private val LECTURE_PROMISE_REPLY = Regex(
+        """(?:我|先|马上|这就|直接)[^。！？\n]{0,10}?(?:打开|进入|切到|切换到|调出|启动|调用|开讲|来|去)""" +
+            """[^。！？\n]{0,10}?(?:讲题|讲题页|讲题视图|讲解|解题|teach_problem)""" +
+            """|(?:打开|进入|切换到|切到)[^。！？\n]{0,6}?(?:讲题页|讲题视图)"""
     )
 
-    private val TOOL_PREAMBLE_NOUN_VERB = Regex(
-        """(?:我先|让我|我来|接下来|下面|先)[^。！？\n]{0,30}?""" +
-            """(?:待办|清单|明细|详情|细节|资料|数据|列表|记录|笔记|日程|记忆|历史)""" +
-            """[^。！？\n]{0,30}?(?:拉取|拉出来|拉出|拉|获取|查询|查看|读取|列出|核对|检查|调取|取回|检索|查|看|找)"""
-    )
+    private var lastAutoLectureText: String = ""
 
-    private val TOOL_PREAMBLE_EN = Regex(
-        """(?is)(?:let me|i'll|i will|i'm going to|i am going to|first,? i(?:'ll| will)?)\s+""" +
-            """(?:fetch|get|list|query|check|read|look up|load|pull|retrieve|gather)\b""" +
-            """[^.\n!?]{0,40}?(?:todo|list|detail|details|item|items|data|tool|tools)"""
-    )
-
-    private val TOOL_INTENT_REASONING = Regex(
-        """(?is)(?:let me|i'll|i will|i need to|i should|i have to|first,? i(?:'ll)?|let's)\s+""" +
-            """(?:call|fetch|get|list|query|check|read|look up|load|pull|retrieve|use)\b""" +
-            """[^.\n!?]{0,60}?(?:todo|list|detail|tool|schedule|memory|calendar|history)""" +
-            """|(?:我先|让我|需要先|要先|应当先|先)[^。！？\n]{0,24}?""" +
-            """(?:调用|查询|获取|拉取|查看|读取|列出|核对|检查|使用)[^。！？\n]{0,24}?""" +
-            """(?:list_todos|待办|清单|明细|详情|细节|资料|数据|工具|日程|记忆|历史)"""
-    )
-
-    private val TOOL_DECLINED = Regex("""(?i)(?:don't|do not|no need|not necessary|无需|不用|不需要|不必).{0,24}(?:call|use|调用|工具|tool)""")
-
-    private fun looksLikeToolPreamble(visible: String, reasoning: String): Boolean {
-        val full = visible.trim()
-        if (full.isEmpty() || full.length > 200) return false
-        // 只看最后一个句子/冒号后的最后一段：避免完整续写（「先…：续写正文。」）被误判为还在承诺
-        val lastSentence = full.trimEnd('。', '！', '？', '!', '?', '.', '…')
-            .split(Regex("[。！？!?.：:\\n]")).lastOrNull()?.trim().orEmpty().ifEmpty { full }
-        if (TOOL_PREAMBLE_VERB_NOUN.containsMatchIn(lastSentence) || TOOL_PREAMBLE_NOUN_VERB.containsMatchIn(lastSentence)) return true
-        if (TOOL_PREAMBLE_EN.containsMatchIn(lastSentence)) return true
-        val tail = reasoning.takeLast(400)
-        if (tail.isBlank() || TOOL_DECLINED.containsMatchIn(tail)) return false
-        return TOOL_INTENT_REASONING.containsMatchIn(tail)
+    private fun lectureFallbackQuestion(visible: String): String? {
+        val userText = lastUserText?.trim().orEmpty()
+        val v = visible.trim()
+        if (userText.length < 2 || v.isEmpty() || v.length > 120) return null
+        // 回复要么在承诺「去打开讲题页/去讲解」，要么是「我先读文档确认原题」这类承诺句
+        val promised = LECTURE_PROMISE_REPLY.containsMatchIn(v) || ToolPreambleDetector.looksLike(v, "")
+        if (!promised) return null
+        val wantsProblem = ChatIntentRouter.naturalLecture(userText) != null || userText.contains("题")
+        if (!wantsProblem) return null
+        if (userText == lastAutoLectureText) return null
+        // 去掉 @文件[标题](id) 提及标记，只把「第10题…」这类真正的问题描述带进讲题页
+        val question = userText.replace(Regex("""@\S*?\[[^\]]*\]\(\d+\)"""), " ").trim()
+        return question.ifEmpty { userText }
     }
+
+    private fun looksLikeToolPreamble(visible: String, reasoning: String): Boolean =
+        ToolPreambleDetector.looksLike(visible, reasoning)
 
     /** 0.2.15：合并续写文本；模型重复上一条/重头再写时去重，避免把同一句叠两遍（真机曾出现「先拉取…：」×2）。 */
     private fun mergeContinuationText(existing: String, next: String): String {
@@ -613,7 +598,7 @@ class ChatViewModel(
         if (droppedCalls) append("其中包含被截断或无法解析的工具调用，系统已丢弃；如需调用工具，请重新完整输出 [TOOL] 行。")
         append("\n继续规则：")
         append("\n1) 不要重复上一条已经写过的任何句子、标题或开头；只输出新的续写内容。")
-        append("\n2) 若上一条正说准备调用工具（例如先查看待办清单），这一条请直接输出完整的 [TOOL]{\"name\":…,\"args\":{…}} 行（可多行，每批最多 8 条）；不要再用「先…：」之类的过渡句。")
+        append("\n2) 若上一条正说准备调用工具（例如先查看待办清单、先读文档确认原题、打开讲题页讲解），这一条请直接输出完整的 [TOOL]{\"name\":…,\"args\":{…}} 行（可多行，每批最多 8 条）；讲题用 teach_problem（args 带 problem 原文）；不要再用「先…：」之类的过渡句。")
         append("\n3) 若无需工具，就从上一条最后一个字后面继续写完正文，直到自然收尾。")
         if (missingTool) append("\n4) 你上一条只是过渡语：这一条不要再复述它；请直接发出你刚才打算调用的 [TOOL] 行，例如 [TOOL]{\"name\":\"list_todos\",\"args\":{\"status\":\"all\"}}。确实不需要工具就直接给最终答复。")
         if (attempt > 0) append("\n这是第 ${attempt + 1} 次续写，上一条仍未完成：请直接给下一步内容，切勿重复之前文本。")
@@ -727,6 +712,21 @@ class ChatViewModel(
                 }
                 _streaming.value = null
                 _agentActivity.value = null
+                // 0.4.73：整轮都没发出工具调用（含多次催促后仍只说不做）时，用户要讲题的就直接开讲题页兜底，
+                // 修复「AI 回复说去讲题/读文档，但讲题页再也拉不起来」。
+                if (toolCallsRaw.isEmpty()) {
+                    val fallback = lectureFallbackQuestion(finalVisible)
+                    if (fallback != null) {
+                        lastAutoLectureText = fallback
+                        chatRepository.append(
+                            scopeType, scopeId, ChatRoles.ASSISTANT,
+                            "已直接打开 AI 讲题页（本轮 AI 未发出工具调用，系统按你的意图自动进入）。", now()
+                        )
+                        _lectureRequest.value = ChatLectureRequest(++lectureRequestSeq, fallback, subjectName)
+                        _uiState.value = ChatUiState.Idle
+                        return
+                    }
+                }
                 if (exhausted) {
                     _uiState.value = ChatUiState.Error(
                         when {
@@ -750,6 +750,16 @@ class ChatViewModel(
                     if (target != null) _progress.value = target to p
                 }
                 if (toolCallsRaw.isEmpty()) {
+                    // 0.4.73：同一条兜底——只说不做的短回复（「我打开讲题页」等）直接进讲题页
+                    val fallback = lectureFallbackQuestion(finalVisible)
+                    if (fallback != null) {
+                        lastAutoLectureText = fallback
+                        chatRepository.append(
+                            scopeType, scopeId, ChatRoles.ASSISTANT,
+                            "已直接打开 AI 讲题页（本轮 AI 未发出工具调用，系统按你的意图自动进入）。", now()
+                        )
+                        _lectureRequest.value = ChatLectureRequest(++lectureRequestSeq, fallback, subjectName)
+                    }
                     finishRound()
                     return
                 }

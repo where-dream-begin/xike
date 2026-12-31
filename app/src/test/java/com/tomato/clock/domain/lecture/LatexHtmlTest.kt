@@ -1,5 +1,6 @@
 package com.tomato.clock.domain.lecture
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -120,5 +121,41 @@ class LatexHtmlTest {
         val (board2, formula2) = normalizeStepBoardFormula("已有板书", "\\(f(x)=x^2-4x+3\\)")
         assertTrue(board2 == "已有板书")
         assertTrue(formula2 == "f(x)=x^2-4x+3")
+    }
+
+    // ———————— 0.4.73 公式渲染健壮性 / 高度测量 ————————
+
+    @Test
+    fun repairTexDropsUnbalancedLeftRightAndDisplayStyle() {
+        val broken = "\\left(\\frac{1}{x\\sqrt{4-x^2}}"
+        assertFalse(LatexHtml.repairTex(broken).contains("\\left"))
+        assertEquals("\\frac{1}{2}", LatexHtml.repairTex("\\displaystyle\\dfrac{1}{2}"))
+        assertEquals("x^2", LatexHtml.repairTex("\$x^2\$"))
+        // 括号成对时原样保留
+        assertEquals("\\left(a+b\\right)", LatexHtml.repairTex("\\left(a+b\\right)"))
+    }
+
+    @Test
+    fun boardLineWithLatexIsRoutedToKatex() {
+        // 板书行只要带反斜杠命令或 $ 定界，就必须走 KaTeX，不能再由纯文本渲染露出源码
+        assertTrue(LatexHtml.containsMath("\\frac{1}{x\\sqrt{4-x^2}}"))
+        assertTrue(LatexHtml.containsMath("第一项：\\dfrac{1}{x\\sqrt{4-x^2}}"))
+        assertTrue(LatexHtml.containsMath("2x\\cdot\\dfrac{1}{x}=2"))
+    }
+
+    @Test
+    fun pageKeepsDisplayMathOverflowVisibleAndReportsExtraHeight() {
+        val html = LatexHtml.page(
+            text = "$$\\int\\left(\\frac{1}{x\\sqrt{4-x^2}}-\\frac{1}{\\sqrt{1+x^2}}\\right)dx$$",
+            dark = true, fontSizePx = 16f, lineHeightPx = 26f,
+            scrollX = true, wrapWidthPx = 600f
+        )
+        // 纵向不能再 hidden，否则大积分/大根号下半部分会被裁掉
+        assertFalse(html.contains("overflow-y:hidden"))
+        assertTrue(html.contains("overflow:visible"))
+        assertTrue(html.contains("padding-bottom:10px"))
+        // 高度上报取 scrollHeight 与 body 的最大值并留余量
+        assertTrue(html.contains("scrollHeight"))
+        assertTrue(html.contains("plainTex"))
     }
 }

@@ -1,6 +1,7 @@
 package com.tomato.clock.domain.lecture
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -37,5 +38,17 @@ class MathPrettyTest {
         val pretty = MathPretty.pretty("\\(\\alpha \\sim c \\cdot x^n \\Rightarrow \\alpha \\text{ 为 } n\\text{ 阶无穷小}\\)")
         assertTrue(pretty.contains("α ∼ c · xⁿ ⇒ α 为 n 阶无穷小"))
         assertEquals("arcsin x", MathPretty.pretty("**\\(\\arcsin x\\)**"))
+    }
+
+    @Test
+    fun convertsNestedFractionsAndSqrtWithoutLeavingCommands() {
+        // 0.4.73：嵌套结构（分母里还有 \sqrt）以前漏转，板书会露出 \frac 源码
+        val pretty = MathPretty.pretty("\\frac{1}{x\\sqrt{4-x^2}}")
+        assertFalse(pretty.contains("\\frac"))
+        assertFalse(pretty.contains("\\sqrt"))
+        assertTrue(pretty.contains("1/(x√(4-x²))"))
+        val two = MathPretty.pretty("2x\\cdot\\dfrac{1}{x}=2")
+        assertFalse(two.contains("\\dfrac"))
+        assertTrue(two.contains("2"))
     }
 }

@@ -96,6 +96,26 @@ object LatexHtml {
         it.code in 0x3000..0x9FFF || it.code in 0xF900..0xFAFF || it.code in 0xFF00..0xFFEF
     }
 
+    /** 0.4.73：模型给的 LaTeX 常带 \left/\right 不成对、\displaystyle、$ 残留等，先修一遍再交 KaTeX，减少渲染失败。 */
+    internal fun repairTex(tex: String): String {
+        var s = tex.trim().trim('$').trim()
+        if (s.isEmpty()) return s
+        val lefts = Regex("""\\left(?![a-zA-Z])""").findAll(s).count()
+        val rights = Regex("""\\right(?![a-zA-Z])""").findAll(s).count()
+        if (lefts != rights) {
+            s = s.replace(Regex("""\\left\s*\.?"""), "").replace(Regex("""\\right\s*\.?"""), "")
+        }
+        s = s.replace("\\displaystyle", "").replace("\\!", "").replace("\\dfrac", "\\frac").trim()
+        // 花括号不成对：去掉尾部孤立的 { / }（KaTeX 会整段报错，不如先截断）
+        var open = 0
+        for (c in s) {
+            if (c == '{') open++ else if (c == '}') open--
+        }
+        if (open > 0) s = s.trimEnd().removeSuffix("{").trim()
+        if (open < 0) s = s.trimEnd().removeSuffix("}").trim()
+        return s
+    }
+
     /** 生成完整 HTML 页面（相对路径引用同目录 katex.min.css / katex.min.js / fonts/）。 */
     fun page(
         text: String,
@@ -106,9 +126,11 @@ object LatexHtml {
         /** 0.4.60：单条公式超宽时按自然宽度排版并上报宽度，交给 Compose 横向滚动 */
         scrollX: Boolean = false,
         /** 0.4.64：>0 时（scrollX 混合模式）文本段落按此宽度折行，仅公式不折行撑开宽度 */
-        wrapWidthPx: Float = 0f
+        wrapWidthPx: Float = 0f,
+        /** 0.4.73：板书行需要跟当前行强调色一致时覆盖墨色（#RRGGBB） */
+        inkOverride: String? = null
     ): String {
-        val ink = if (dark) "#E3DCCF" else "#1B1915"
+        val ink = inkOverride ?: if (dark) "#E3DCCF" else "#1B1915"
         val body = bodyHtml(text)
         val pen = if (dark) "#E79A63" else "#C9642F"
         val marksJson = buildMarksJson(marks)
@@ -126,7 +148,9 @@ object LatexHtml {
             append(".h{font-weight:700;font-size:1.14em;margin:2px 0 6px 0;}")
             append(".li{margin:0 0 5px 0;padding-left:15px;position:relative;}")
             append(".li:before{content:'•';position:absolute;left:1px;opacity:.72;}")
-            append(".display{margin:7px 0;text-align:center;overflow-x:auto;overflow-y:hidden;}")
+            // 0.4.73：overflow-y 不能用 hidden——大积分/大根号这类高公式会从下方被裁掉；
+            // 非滚动态统一 visible，超宽交给外层 Compose 横向滚动
+            append(".display{margin:7px 0;text-align:center;overflow:visible;}")
             append(".katex{font-size:1.06em;} .katex-display{margin:0.25em 0;}")
             // 0.4.70：Markdown 表格（文字稿说「列个小表格」时板书同步生成的表格）
             append(".tbl{border-collapse:collapse;margin:6px 0;font-size:.94em;line-height:1.5;}")
@@ -139,6 +163,8 @@ object LatexHtml {
             append("font-size:.72em;line-height:1.25;color:$pen;white-space:nowrap;")
             append("font-family:'Noto Serif CJK SC',serif;font-weight:700;}")
             append(".mknote.on{opacity:1;}")
+            // 0.4.73：内容底部留余量——最后一条公式的 margin 会塌陷出父容器，padding 能撑住不被裁
+            append("#content{padding-bottom:10px;}")
             // 0.4.60：超宽单公式模式——公式不折行、不裁剪，body 按自然宽度排版并由 Compose 横向滑动查看
             if (scrollX) {
                 append("body.xs{width:max-content;margin:0 auto;}")
@@ -160,14 +186,38 @@ object LatexHtml {
             append("<script>")
             append("(function(){")
             append("var MARKS=$marksJson;var markActive=0;var markEls=[];var PEN='$pen';var NS='http://www.w3.org/2000/svg';")
+            // 0.4.73：高度取「内容矩形 / scrollHeight / body」三者最大值并留余量，避免高公式下缘被裁
             append("function report(){try{var c=document.getElementById('content');if(!c)return;var rc=c.getBoundingClientRect();")
-            append("if(window.LatexBridge&&window.LatexBridge.setHeight){LatexBridge.setHeight(Math.ceil(rc.height)+(markActive>0?7:0));}")
+            append("var h=Math.max(rc.height,c.scrollHeight||0,(document.body&&document.body.scrollHeight)||0);")
+            append("if(window.LatexBridge&&window.LatexBridge.setHeight){LatexBridge.setHeight(Math.ceil(h)+(markActive>0?7:0)+4);}")
             append("if(window.LatexBridge&&window.LatexBridge.setWidth){LatexBridge.setWidth(Math.ceil(rc.width));}}catch(e){}}")
+            // 0.4.73：KaTeX 渲染失败时先按修复版重试，仍失败就转成可读文本（绝不把反斜杠命令原样露出来）
+            append("function repairTex(t){var s=t;")
+            append("var l=(s.match(/\\\\left(?![a-zA-Z])/g)||[]).length,r=(s.match(/\\\\right(?![a-zA-Z])/g)||[]).length;")
+            append("if(l!==r){s=s.replace(/\\\\left\\s*\\.?/g,'').replace(/\\\\right\\s*\\.?/g,'');}")
+            append("s=s.replace(/\\\\displaystyle/g,'').replace(/\\\\!/g,'').replace(/\\\\dfrac/g,'\\\\frac');return s;}")
+            append("function plainTex(t){var s=t;")
+            append("for(var k=0;k<3;k++){s=s.replace(/\\\\[dt]?frac\\s*\\{([^{}]*)\\}\\s*\\{([^{}]*)\\}/g,'($1)/($2)');")
+            append("s=s.replace(/\\\\sqrt\\s*\\{([^{}]*)\\}/g,'\\u221a($1)');}")
+            append("s=s.replace(/\\\\text\\s*\\{([^{}]*)\\}/g,'$1').replace(/\\\\mathrm\\s*\\{([^{}]*)\\}/g,'$1');")
+            append("var m={'\\\\cdot':'\\u00b7','\\\\times':'\\u00d7','\\\\div':'\\u00f7','\\\\pm':'\\u00b1',")
+            append("'\\\\int':'\\u222b','\\\\sum':'\\u2211','\\\\infty':'\\u221e','\\\\pi':'\\u03c0','\\\\to':'\\u2192',")
+            append("'\\\\rightarrow':'\\u2192','\\\\leftarrow':'\\u2190','\\\\leq':'\\u2264','\\\\geq':'\\u2265','\\\\neq':'\\u2260',")
+            append("'\\\\theta':'\\u03b8','\\\\alpha':'\\u03b1','\\\\beta':'\\u03b2','\\\\lim':'lim','\\\\ln':'ln','\\\\log':'log',")
+            append("'\\\\sin':'sin','\\\\cos':'cos','\\\\tan':'tan','\\\\arcsin':'arcsin','\\\\arctan':'arctan','\\\\exp':'exp'};")
+            append("for(var k2 in m){s=s.split(k2).join(m[k2]);}")
+            append("s=s.replace(/\\\\[a-zA-Z]+/g,'').replace(/\\\\[,;: ]/g,' ').replace(/[{}]/g,'');")
+            append("return s.replace(/\\s+/g,' ').trim();}")
+            append("function drawTex(el,tex,disp){el.innerHTML='';")
+            append("try{katex.render(tex,el,{displayMode:disp,throwOnError:false,strict:'ignore',trust:false});}catch(e){el.textContent=plainTex(tex);return;}")
+            append("if(el.querySelector&&el.querySelector('.katex-error')){")
+            append("var r2=repairTex(tex);")
+            append("if(r2&&r2!==tex){el.innerHTML='';")
+            append("try{katex.render(r2,el,{displayMode:disp,throwOnError:false,strict:'ignore',trust:false});}catch(e2){}}")
+            append("if(el.querySelector('.katex-error')){el.innerHTML='';el.textContent=plainTex(tex);}}}")
             append("function render(){var els=document.querySelectorAll('[data-tex]');")
             append("for(var i=0;i<els.length;i++){var el=els[i];var tex=el.getAttribute('data-tex')||'';")
-            append("var disp=el.getAttribute('data-display')==='1';")
-            append("try{katex.render(tex,el,{displayMode:disp,throwOnError:false,strict:'ignore',trust:false});}")
-            append("catch(e){el.textContent=tex;}}report();}")
+            append("var disp=el.getAttribute('data-display')==='1';drawTex(el,tex,disp);}report();}")
             append(markScript())
             append("render();layoutMarks();")
             append("if(document.fonts&&document.fonts.ready){document.fonts.ready.then(function(){layoutMarks();report();});}")
@@ -554,9 +604,10 @@ object LatexHtml {
     }
 
     private fun appendDisplay(out: StringBuilder, tex: String) {
-        if (tex.isEmpty()) return
+        val fixed = repairTex(tex)
+        if (fixed.isEmpty()) return
         out.append("<div class=\"display\" data-display=\"1\" data-tex=\"")
-            .append(escapeAttr(tex)).append("\"></div>")
+            .append(escapeAttr(fixed)).append("\"></div>")
     }
 
     /** 单行内联解析：显式 $...$ / \(...\)、粗体、裸公式。 */
@@ -581,7 +632,7 @@ object LatexHtml {
                     // 否则 KaTeX 报 Unknown character 渲染成红码；含 \text{中文} 的仍走公式
                     if (tex.isNotEmpty() && (!hasPlainCjk(tex) || tex.contains("\\text"))) {
                         flushPlain()
-                        out.append("<span class=\"im\" data-tex=\"").append(escapeAttr(tex)).append("\"></span>")
+                        out.append("<span class=\"im\" data-tex=\"").append(escapeAttr(repairTex(tex))).append("\"></span>")
                         i = end + 1
                         continue
                     }
@@ -594,7 +645,7 @@ object LatexHtml {
                     val tex = line.substring(i + 2, end).trim()
                     if (tex.isNotEmpty() && (!hasPlainCjk(tex) || tex.contains("\\text"))) {
                         flushPlain()
-                        out.append("<span class=\"im\" data-tex=\"").append(escapeAttr(tex)).append("\"></span>")
+                        out.append("<span class=\"im\" data-tex=\"").append(escapeAttr(repairTex(tex))).append("\"></span>")
                         i = end + 2
                         continue
                     }
@@ -629,7 +680,7 @@ object LatexHtml {
             val start = span.first + lead
             val end = start + core.length
             if (start > last) sb.append(escapeHtml(text.substring(last, start)))
-            sb.append("<span class=\"im\" data-tex=\"").append(escapeAttr(core)).append("\"></span>")
+            sb.append("<span class=\"im\" data-tex=\"").append(escapeAttr(repairTex(core))).append("\"></span>")
             last = end
         }
         if (last < text.length) sb.append(escapeHtml(text.substring(last)))

@@ -62,23 +62,31 @@ object MathPretty {
         s = s.replace("$$", "").replace("$", "")
         s = s.replace("**", "")
 
-        // \frac{a}{b} → (a)/(b)；\dfrac / \tfrac 同理
+        // 0.4.73：\sqrt 先转、再转 \frac，并循环几轮——模型常写嵌套（\frac{1}{x\sqrt{4-x^2}}），
+        // 只跑一遍会因为分母里还有花括号而漏转，最终把 \frac 原样留给用户
         val frac = Regex("""\\[dt]?frac\{([^{}]+)\}\{([^{}]+)\}""")
+        val sqrt = Regex("""\\sqrt\{([^{}]+)\}""")
         var guard = 0
-        while (frac.containsMatchIn(s) && guard++ < 8) {
-            s = frac.replace(s) { m ->
-                val a = m.groupValues[1].trim()
-                val b = m.groupValues[2].trim()
-                val left = if (a.length > 1 && !a.startsWith("(")) "($a)" else a
-                val right = if (b.length > 1 && !b.startsWith("(")) "($b)" else b
-                "$left/$right"
+        while (guard++ < 8) {
+            var changed = false
+            if (sqrt.containsMatchIn(s)) {
+                s = sqrt.replace(s) { m ->
+                    val inner = m.groupValues[1]
+                    if (inner.length == 1) "√$inner" else "√($inner)"
+                }
+                changed = true
             }
-        }
-
-        // \sqrt{x} → √(x)
-        s = Regex("""\\sqrt\{([^{}]+)\}""").replace(s) { m ->
-            val inner = m.groupValues[1]
-            if (inner.length == 1) "√$inner" else "√($inner)"
+            if (frac.containsMatchIn(s)) {
+                s = frac.replace(s) { m ->
+                    val a = m.groupValues[1].trim()
+                    val b = m.groupValues[2].trim()
+                    val left = if (a.length > 1 && !a.startsWith("(")) "($a)" else a
+                    val right = if (b.length > 1 && !b.startsWith("(")) "($b)" else b
+                    "$left/$right"
+                }
+                changed = true
+            }
+            if (!changed) break
         }
 
         // \text{...} / \mathrm{...} 只保留内部文字

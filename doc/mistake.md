@@ -1,4 +1,4 @@
-# 错误记录（doc/mistake.md）
+﻿# 错误记录（doc/mistake.md）
 
 > 维护规则：索引编号升序排列；含错误原文、原因、解决方法；未解决标注「待解决」。
 
@@ -1298,3 +1298,18 @@ easoningTokens；全量单测 515/515 通过。
 - **现象**：配置 DeepSeek 等默认厂商后，智能管家 / 待办对话请求 AI 全部提示「这次没连上 AI，已切换本地模式」；真机日志：`http 422 body={"error":{"message":"Failed to deserialize the JSON body into the target type: tools[0].type: unknown variant \`web_search\`, expected \`function\` ..."}}`。
 - **根因**：① 提供商开启「原生联网」时请求体带 `tools:[{type:"web_search"}]`，该网关不支持此字段且按 FastAPI/Rust 校验风格返回 **422**，而 `AiClient` 的自动降级只判断 `code == 400`，于是降级未触发直接失败；② json_schema / json_object / stream_options 被拒也只按 400 处理，且没有「完全不传 response_format」的兜底；③ 推理模型（deepseek-reasoner / R1 / o 系列）不支持 response_format 与 temperature，却仍按普通模型下发；④ Base URL 误粘 `/chat/completions` 时拼接会重复。
 - **解决**：`AiVendorCompat` 统一识别参数被拒（400/422）、归一化 Base URL、识别推理模型；`AiClient` 流式与非流式都改为逐级降级链（tools → json_schema → json_object → 无 response_format → 去 stream_options）并记忆不支持项；推理模型主动省略 response_format / temperature / tools；补充 5 组单测。
+
+## E-244（P0）：AI 讲题一次后，再让它讲题 / 读资料就「拉不起工具」（已解决，0.4.73）
+- **现象**：用户在待办对话里让 AI 讲第 10/15 题，AI 回复「我先读文档确认第10题原题。」「第10题是定积分求面积的题，我开讲题页。」但讲题页没有打开、文档也没读；用户重复发同一句仍然只得到同类承诺，偶尔又能成功（截图 08:57 两次失败、09:08 成功）。
+- **根因**：所谓「工具」是模型在正文里输出 [TOOL]{…} 行、由 App 解析执行。0.2.16 有「承诺句但无工具调用」的自动催促，但识别用的动词/名词表只覆盖「拉取待办/清单/明细/资料…」这类说法；`我先读文档确认第10题原题`（动词「读」、名词「文档/原题」）和 `我开讲题页`（讲题类承诺）都匹配不到，于是系统认为这是一条正常回复，回合直接结束，表现为「再也拉不起工具」。模型上下文里工具行的先例也在隐藏后丢失，越聊越难触发。
+- **解决**：① 把承诺句识别抽成 `domain/chat/ToolPreambleDetector`（可单测）：补全动词（读/打开/调出/加载/载入/解析/翻看/翻开/翻出/确认/定位 等）与名词（文档/文件/原题/题目/试卷/原文/材料/课件/附件/图片），新增讲题承诺分支，reasoning 中也识别 teach_problem / read_document；② 整轮无任何工具调用时加确定性兜底：若回复是短承诺句（≤120 字、含讲题/讲解/读文档）且用户消息在问题目或要求讲题，系统直接打开 AI 讲题页（带该条用户消息）并留痕，不再空转；③ 自动续写提示补上 teach_problem 示例，降低模型再次「只说不做」。
+
+## E-245（P1）：公式框内公式下半部分显示不全（已解决，0.4.73）
+- **现象**：讲题板书「重点公式」框里，带大积分号 / 大根号的高公式底部被裁掉一截（截图 08:49、09:12）。
+- **根因**：① CSS `.display{overflow-x:auto;overflow-y:hidden}` 会把超出行盒的高公式纵向裁掉；② 高度上报只用 `#content` 的 `getBoundingClientRect()`，最后一条公式的 7px margin 塌陷出父容器、取整误差也吃掉几像素，WebView 容器高度比实际内容矮；③ 公式框最小高度 72dp 偏紧。
+- **解决**：`.display` 改 `overflow:visible`；`#content` 加 `padding-bottom:10px` 阻断 margin 塌陷；上报高度改取 `contentRect / scrollHeight / body.scrollHeight` 最大值并 +4px 余量；公式框最小高度 96dp、底部 padding 14dp。
+
+## E-246（P1）：板书区域公式不渲染，直接露出 \frac 源码（已解决，0.4.73）
+- **现象**：讲题板书正文出现 `\frac{1}{x\sqrt{4-x^2}}-\frac{1}{\sqrt{1+x^2}}`、`第一项：\dfrac{1}{x\sqrt{4-x^2}}`、`2x\cdot\dfrac{1}{x}=2` 等原始 LaTeX（截图 08:49、09:12）。
+- **根因**：板书行（cue.board，逐句短板书）走的是纯文本 `PencilText`（Compose Text），完全没有 KaTeX 通道，模型在短板书里写 LaTeX 就只能原样显示；另外模型输出常带 `\left/\right` 不成对、`\displaystyle`、`\dfrac` 等，即使走 KaTeX 也可能解析失败后回落成源码。
+- **解决**：① 板书行含 LaTeX（反斜杠或 `$` 定界）时改走 `LatexMathText`（KaTeX 渲染），并支持传入当前行强调色（`inkColor`）；② 新增 `LatexHtml.repairTex`：`\left/\right` 不成对时去掉、`\displaystyle`/`\!` 去除、`\dfrac`→`\frac`、括号不成对时截断；③ JS 端 KaTeX 渲染后若出现 `.katex-error`，先按修复版重试，仍失败则转成可读文本（`plainTex`：分式→(a)/(b)、`\sqrt{x}`→√(x)、常用符号→Unicode），保证板书永远不再出现反斜杠命令；④ 为控制 WebView 数量，只有「正在讲的这一步」板书行走 KaTeX，其余步骤用 MathPretty 转成可读文本。
